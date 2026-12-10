@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,12 @@ const stub = (name, body) => {
 };
 stub(
   "ssh",
-  String.raw`if [[ $1 == -G ]]; then echo "hostname 192.0.2.250"; exit 0; fi
+  String.raw`if [[ $1 == -G ]]; then
+  named=192.0.2.250
+  for pair in $STUB_SSH_HOSTNAMES; do [[ $(cut -d= -f1 <<<"$pair") == "$2" ]] && named=$(cut -d= -f2- <<<"$pair"); done
+  echo "hostname $named"
+  exit 0
+fi
 for arg; do host=$probe; probe=$arg; done
 [[ -n $STUB_PROBED ]] && echo "$host" >> "$STUB_PROBED"
 sleep 0.5
@@ -27,10 +32,17 @@ STUB_HOST=$host exec bash -c "$probe"`,
 stub("uptime", "echo '10:00  up 1 day, 2 users, load averages: 1.00 1.00 1.00'");
 stub("df", String.raw`printf 'Filesystem 1G-blocks Used Available Capacity Mounted\n/dev/disk3s5 1000 500 400 50%% /\n'`);
 stub("sysctl", "echo 10");
-stub("pmset", `echo "Now drawing from 'AC Power'"`);
+stub("pmset", String.raw`if [[ -n $STUB_BATTERY ]]; then echo "Now drawing from 'Battery Power'"; else echo "Now drawing from 'AC Power'"; fi`);
+stub("ifconfig", String.raw`printf 'lo0: flags=8049<UP,LOOPBACK>
+	inet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP>
+	inet 192.0.2.5 netmask 0xffffff00
+'`);
+stub("dscacheutil", String.raw`case "$5" in *alias*) echo "name: $5"; echo "ip_address: 192.0.2.5" ;; esac`);
 stub(
   "scutil",
-  String.raw`echo 'IPv4 network interface information'
+  String.raw`[[ $1 == --get ]] && exit 1
+echo 'IPv4 network interface information'
 if [[ " $STUB_NO_IPV4 " == *" $STUB_HOST "* ]]; then echo '   No IPv4 states found'; else echo '     en0 : flags      : 0x5 (IPv4,DNS)'; fi
 echo 'REACH : flags 0x00000002 (Reachable)'`,
 );
@@ -67,4 +79,27 @@ test("the default candidates probe mbp1, then the mini2 workhorse, then mini", a
   assert.equal(pick.status, 0);
   assert.equal(pick.host, "mbp1");
   assert.deepEqual(readFileSync(probed, "utf8").trim().split("\n"), ["mbp1", "mini2", "mini"]);
+});
+
+const selfAliases = `selfmac=192.0.2.5 selfloop=localhost selfname=${hostname().toUpperCase()} selfalias=selfalias.local`;
+
+test("an alias naming this Mac by address, localhost, its hostname or a name that resolves to it is probed here, not over SSH", async () => {
+  const probed = join(scratch, "probed-self");
+  const pick = await run(join(scratch, "reservations-self"), {
+    PICK_HOSTS: "selfmac selfloop selfname selfalias h2",
+    STUB_SSH_HOSTNAMES: selfAliases,
+    STUB_PROBED: probed,
+  });
+  assert.equal(pick.status, 0);
+  assert.deepEqual(readFileSync(probed, "utf8").trim().split("\n"), ["h2"]);
+});
+
+test("with no host fit to build, the fallback finds this Mac by any of its names", async () => {
+  const pick = await run(join(scratch, "reservations-fallback"), {
+    PICK_HOSTS: "h1 selfalias h2",
+    STUB_SSH_HOSTNAMES: selfAliases,
+    STUB_BATTERY: "1",
+  });
+  assert.equal(pick.status, 0);
+  assert.equal(pick.host, "selfalias");
 });
