@@ -48,6 +48,7 @@ import {
   linuxFamily,
   markdown,
   parseArgs,
+  attempt,
   permanentControlError,
   pollUntil,
   runFeatureChecks,
@@ -463,6 +464,45 @@ test("a timeout squeezed into the deadline's tail never hides the error the poll
   assert.match(result.error.message, /failed - not ready/);
   assert.equal(result.settled, false);
   assert.equal(reads, 3, "an early-firing timer leaves room for a tail read");
+});
+
+test("a retry squeezed into the deadline's tail never replaces the verdict the earlier runs got", async () => {
+  const clock = fakeClock({ step: (ms) => ms - 0.5 });
+  const deadline = 3000;
+  const budgets = [];
+  const result = await attempt(deadline, 1000, async () => {
+    const budget = deadline - clock.now();
+    budgets.push(budget);
+    if (budget < 1000) return { ok: false, symptom: null, detail: "Runtime.evaluate got no answer within 0.001 s" };
+    return { ok: false, symptom: "not-blocked", detail: "the ad request wasn't blocked" };
+  }, { now: clock.now, wait: clock.wait });
+  assert.equal(result.symptom, "not-blocked");
+  assert.match(result.detail, /wasn't blocked/);
+  assert.ok(budgets.every((budget) => budget >= 1000), `every run had a retry's budget, got ${budgets.join(", ")}`);
+});
+
+test("attempt keeps retrying while a run fits and returns the first one that passes", async () => {
+  const clock = fakeClock({ step: (ms) => ms });
+  let runs = 0;
+  const result = await attempt(10_000, 1000, async () => {
+    runs += 1;
+    return runs === 3 ? { ok: true, symptom: null, detail: "blocked" } : { ok: false, symptom: null, detail: "not yet" };
+  }, { now: clock.now, wait: clock.wait });
+  assert.equal(result.ok, true);
+  assert.equal(runs, 3);
+  assert.deepEqual(clock.waits, [1000, 1000]);
+});
+
+test("attempt always runs once, even with less than a retry's budget left", async () => {
+  const clock = fakeClock({ step: (ms) => ms });
+  let runs = 0;
+  const result = await attempt(500, 1000, async () => {
+    runs += 1;
+    throw new Error("DevTools didn't answer");
+  }, { now: clock.now, wait: clock.wait });
+  assert.equal(runs, 1);
+  assert.deepEqual(clock.waits, []);
+  assert.match(result.detail, /DevTools didn't answer/);
 });
 
 test("pollUntil still reports a timeout when that is the only thing it got", async () => {

@@ -525,18 +525,19 @@ async function screenshot(session, file, deadline) {
   }
 }
 
-async function attempt(deadline, everyMs, run) {
+export async function attempt(deadline, everyMs, run, { now = Date.now, wait = sleep } = {}) {
   let last = null;
   for (;;) {
     try {
       const verdict = await run();
-      if (verdict.ok || verdict.final || Date.now() + everyMs >= deadline) return verdict;
+      if (verdict.ok || verdict.final || now() + everyMs >= deadline) return verdict;
       last = verdict;
     } catch (error) {
       last = unanswered(error.message);
-      if (Date.now() + everyMs >= deadline) return last;
+      if (now() + everyMs >= deadline) return last;
     }
-    await sleep(everyMs);
+    await wait(everyMs);
+    if (now() + everyMs > deadline) return last;
   }
 }
 
