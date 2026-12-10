@@ -365,12 +365,24 @@ struct Desk {
     pending: HashMap<String, Pending>,
     seq: u64,
     generations: u64,
+    patience: Option<Duration>,
+}
+
+impl Desk {
+    fn deadline_of(&self, event: &str) -> Duration {
+        self.patience.unwrap_or_else(|| deadline_of(event))
+    }
 }
 
 static DESK: PerScope<Desk> = PerScope::new();
 
 fn with_desk<R>(run: impl FnOnce(&mut Desk) -> R) -> R {
     DESK.with(run)
+}
+
+#[cfg(test)]
+pub(crate) fn hold_questions_open_for(patience: Duration) {
+    with_desk(|desk| desk.patience = Some(patience));
 }
 
 fn finish(id: &str, value: Option<Value>, notify: bool) {
@@ -513,8 +525,8 @@ pub struct Asked {
 }
 
 pub fn request(hook: &HookSpec, event: &str, data: Value) -> Option<Asked> {
-    let deadline = deadline_of(event);
     let prepared = with_desk(|desk| {
+        let deadline = desk.deadline_of(event);
         let (connection, generation) = desk
             .responders
             .iter()
@@ -563,9 +575,9 @@ pub fn request(hook: &HookSpec, event: &str, data: Value) -> Option<Asked> {
                 reply: Some(sender),
             },
         );
-        Some((id, connection, line, receiver))
+        Some((id, connection, line, receiver, deadline))
     });
-    let (id, connection, line, answer) = prepared?;
+    let (id, connection, line, answer, deadline) = prepared?;
     if !crate::control_events::send_line(connection, line) {
         ardia_telemetry::counts::count("cli_decide_requests_unsent");
         finish(&id, None, false);

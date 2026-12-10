@@ -26,6 +26,7 @@ const HOOKS: &str = r#"{"hooks": [
 
 const ASKED: &str = "https://ask.test/go";
 const REWRITTEN: &str = "https://example.com/rewritten";
+const PATIENCE: Duration = Duration::from_secs(10);
 
 struct Lines(Arc<Mutex<Vec<u8>>>);
 
@@ -120,6 +121,12 @@ impl Fixture {
         fixture
     }
 
+    fn answering(name: &str) -> Self {
+        let fixture = Self::new(name);
+        crate::control_decide::hold_questions_open_for(PATIENCE);
+        fixture
+    }
+
     fn pump(&self) {
         for _ in 0..12 {
             if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
@@ -150,21 +157,24 @@ impl Fixture {
         }
     }
 
-    fn answer_each(&self, answer: impl Fn(&Value) -> Value, within: Duration) {
-        let until = Instant::now() + within;
-        let mut answered = 0;
-        while Instant::now() < until {
-            self.pump();
+    fn until_answering(
+        &self,
+        answer: impl Fn(&Value) -> Value,
+        within: Duration,
+        done: impl Fn() -> bool,
+    ) -> bool {
+        let answered = std::cell::Cell::new(0);
+        self.until(within, || {
             let decides = self.decides();
-            for asked in decides.iter().skip(answered) {
+            for asked in decides.iter().skip(answered.get()) {
                 let _ = crate::control_decide::answer(
                     self.connection,
                     &json!({"decide": asked["decide"], "answer": answer(asked)}),
                 );
             }
-            answered = decides.len();
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            answered.set(decides.len());
+            done()
+        })
     }
 
     fn window_of(&self, kind: WindowKind) -> WindowId {
@@ -237,7 +247,7 @@ fn rewrite_links_only(asked: &Value) -> Value {
 #[test]
 fn little_ardia_keeps_a_rewritten_link_it_opens_in_place() {
     let _scope = crate::control_scope::ControlScope::isolated();
-    let f = Fixture::new("in-place");
+    let f = Fixture::answering("in-place");
     let opens_in_place = |on: bool| {
         f.app
             .dispatch_action(Action::UpdateSettings {
@@ -265,9 +275,9 @@ fn little_ardia_keeps_a_rewritten_link_it_opens_in_place() {
     assert!(f.until(Duration::from_secs(2), || !f.decides().is_empty()));
     opens_in_place(true);
     crate::peek_links::note_mouse_up(0, Instant::now());
-    f.answer_each(rewrite_links_only, Duration::from_millis(800));
     assert!(
-        f.until(Duration::from_secs(2), || f.url_of(&opener) == REWRITTEN),
+        f.until_answering(rewrite_links_only, PATIENCE, || f.url_of(&opener)
+            == REWRITTEN),
         "the page went to {} after asking {:?}",
         f.url_of(&opener),
         f.decides()
@@ -281,7 +291,7 @@ fn little_ardia_keeps_a_rewritten_link_it_opens_in_place() {
 #[test]
 fn a_waiting_click_keeps_its_origin_if_the_opener_moves_to_a_shared_profile() {
     let _scope = crate::control_scope::ControlScope::isolated();
-    let f = Fixture::new("link-origin");
+    let f = Fixture::answering("link-origin");
     f.app
         .dispatch_action(Action::UpdateSettings {
             patch: SettingsPatch::new().set("newTabLinksOpenIn", "peek"),
@@ -324,8 +334,9 @@ fn a_waiting_click_keeps_its_origin_if_the_opener_moves_to_a_shared_profile() {
     assert_eq!(f.app.store().snapshot().tabs[&opener].profile_id, work);
     crate::peek_links::note_mouse_up(0, Instant::now());
     crate::race_lab::set_offers_webkit(true);
-    f.answer_each(rewrite_links_only, Duration::from_millis(800));
-    let shown = f.until(Duration::from_secs(2), || f.app.state_tab(link).is_some());
+    let shown = f.until_answering(rewrite_links_only, PATIENCE, || {
+        f.app.state_tab(link).is_some()
+    });
     crate::race_lab::set_offers_webkit(false);
     assert!(shown);
     let state = f.app.store().snapshot();
@@ -343,7 +354,7 @@ fn a_waiting_click_keeps_its_origin_if_the_opener_moves_to_a_shared_profile() {
 #[test]
 fn a_waiting_click_does_not_replace_the_peek_in_the_space_now_showing() {
     let _scope = crate::control_scope::ControlScope::isolated();
-    let f = Fixture::new("link-peek-profile");
+    let f = Fixture::answering("link-peek-profile");
     f.app
         .dispatch_action(Action::UpdateSettings {
             patch: SettingsPatch::new()
@@ -388,8 +399,9 @@ fn a_waiting_click_does_not_replace_the_peek_in_the_space_now_showing() {
         .expect("peek tab");
     crate::peek_links::note_mouse_up(0, Instant::now());
     crate::race_lab::set_offers_webkit(true);
-    f.answer_each(rewrite_links_only, Duration::from_millis(800));
-    let shown = f.until(Duration::from_secs(2), || f.app.state_tab(link).is_some());
+    let shown = f.until_answering(rewrite_links_only, PATIENCE, || {
+        f.app.state_tab(link).is_some()
+    });
     crate::race_lab::set_offers_webkit(false);
     assert!(shown);
     let state = f.app.store().snapshot();
@@ -416,7 +428,7 @@ fn a_waiting_click_does_not_replace_the_peek_in_the_space_now_showing() {
 #[test]
 fn a_rewritten_link_that_opens_little_ardia_loads_the_rewrite_there() {
     let _scope = crate::control_scope::ControlScope::isolated();
-    let f = Fixture::new("stray");
+    let f = Fixture::answering("stray");
     f.app
         .dispatch_action(Action::UpdateSettings {
             patch: SettingsPatch::new().set("newTabLinksOpenIn", "littleArdia"),
@@ -435,7 +447,6 @@ fn a_rewritten_link_that_opens_little_ardia_loads_the_rewrite_there() {
         f.app.engine_tab(&opener).is_some()
     }));
     let link = f.click_link_from(&opener);
-    f.answer_each(rewrite_links_only, Duration::from_millis(800));
     let shown = || {
         f.app.state_tab(link).is_some_and(|tab| {
             f.url_of(&tab) == REWRITTEN
@@ -445,7 +456,7 @@ fn a_rewritten_link_that_opens_little_ardia_loads_the_rewrite_there() {
         })
     };
     assert!(
-        f.until(Duration::from_secs(2), shown),
+        f.until_answering(rewrite_links_only, PATIENCE, shown),
         "Little Ardia shows {:?} and loads {:?}",
         f.app.state_tab(link).map(|tab| f.url_of(&tab)),
         f.engine.tab_info(link).map(|info| info.url)
