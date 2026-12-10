@@ -33,6 +33,7 @@ chmodSync(join(repo, "scripts", "agent", "pick-host"), 0o755);
 mkdirSync(join(repo, "scripts", "lib"), { recursive: true });
 copyFileSync(join(here, "..", "lib", "current-copy.sh"), join(repo, "scripts", "lib", "current-copy.sh"));
 copyFileSync(join(here, "..", "lib", "runtime-shaders.sh"), join(repo, "scripts", "lib", "runtime-shaders.sh"));
+copyFileSync(join(here, "..", "lib", "this-mac.sh"), join(repo, "scripts", "lib", "this-mac.sh"));
 writeFileSync(join(repo, "Cargo.toml"), "[workspace]\n");
 writeFileSync(join(repo, ".gitignore"), "/target\n");
 writeFileSync(join(repo, "crates", "ardia-ui", "Cargo.toml"), "[package]\n");

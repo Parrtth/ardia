@@ -10,6 +10,8 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
   sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 fi
+here="$(cd "$(dirname "$0")" && pwd -P)"
+. "$here/../lib/this-mac.sh"
 min_free=${1:-30}
 resv=${PICK_HOST_RESERVATIONS:-/tmp/ac-pick-host.reservations}
 touch "$resv"
@@ -25,16 +27,11 @@ if [[ -z ${PICK_HOST_LOCKED:-} ]] && locker=$(command -v lockf || command -v flo
   echo "pick-host: waited 90 s for $resv.lock, picking without it" >&2
 fi
 now=$(date +%s)
-is_self() {
-  local ip
-  ip=$(ssh -G "$1" 2>/dev/null | awk '$1=="hostname"{print $2}')
-  ifconfig 2>/dev/null | grep -qw "inet $ip"
-}
 best=""
 best_score=""
 for h in ${PICK_HOSTS:-mbp1 mini2 mini}; do
   probe='uptime; df -g /System/Volumes/Data | tail -1; sysctl -n hw.ncpu; pmset -g batt | head -1; scutil --nwi 2>/dev/null | grep -m1 "No IPv4 states found" || true'
-  if is_self "$h"; then
+  if is_this_mac "$h"; then
     info=$(bash -c "$probe")
   else
     info=$(timeout 8 ssh -o ConnectTimeout=4 -o BatchMode=yes "$h" "$probe" 2>/dev/null) || continue
@@ -55,7 +52,7 @@ for h in ${PICK_HOSTS:-mbp1 mini2 mini}; do
   fi
 done
 if [[ -z $best ]]; then
-  for h in ${PICK_HOSTS:-mbp1 mini2 mini}; do is_self "$h" && best=$h; done
+  for h in ${PICK_HOSTS:-mbp1 mini2 mini}; do is_this_mac "$h" && best=$h; done
   best=${best:-localhost}
 fi
 echo "$best $now" >> "$resv"
