@@ -41,6 +41,7 @@ READ_ON_EVERY_PLATFORM = (
 )
 MAC_BUNDLE = (
     "crates/ardia-app/*", "crates/ardia-ui/*", "crates/ardia-webkit/*", "crates/ardia-engine/*",
+    "third_party/gpui/gpui/*", "third_party/gpui/gpui_platform/*",
     "third_party/gpui/gpui_macos/*", "third_party/gpui/gpui_apple/*", "scripts/build-gpui-macos*",
     "scripts/ci/metal-toolchain.sh", "scripts/ci/xcode-cache-build.sh", "scripts/lib/releases.sh",
     "scripts/release/gpui-*", "*/resources/*", "*/icons/*", "*.icns", "*.xcassets/*", "*.swift", "*.mm",
@@ -233,8 +234,11 @@ def changed_platforms(text, ranges, brace_end):
     lines = [0, *(match.end() for match in re.finditer("\n", text)), len(text)]
     edits = [(lines[start - 1], lines[start - 1 + count]) for start, count in ranges if count]
     platforms = set()
+    handled_cfg = set()
     for match in CFG.finditer(text):
         start, end = match.span()
+        if start in handled_cfg:
+            continue
         raw = match[0]
         if match[2] is not None:
             targets = cfg_platforms(match[2])
@@ -249,7 +253,8 @@ def changed_platforms(text, ranges, brace_end):
             end = close + 1
             inner = text[match.end():close]
             expr = first_arg(inner) if raw.startswith("cfg_attr") else inner
-            targets = cfg_platforms(expr)
+            negated = raw.startswith("cfg!") and bool(re.search(r"(?<![!=\w])!\s*$", text[max(0, start - 16):start]))
+            targets = cfg_platforms(f"not({expr})" if negated else expr)
         if not targets:
             continue
         if match[1] == "!":
@@ -264,14 +269,18 @@ def changed_platforms(text, ranges, brace_end):
             end = end + next_table.start() if next_table else len(text)
         if any(left < end and right > start for left, right in edits):
             platforms.update(targets)
-        if raw.startswith("cfg!") and not re.search(r"\belse\s+if\s+$", text[max(0, start - 32):start]):
+        if raw.startswith("cfg!") and not re.search(r"\belse\s+if\s+!?\s*$", text[max(0, start - 32):start]):
             remaining = set(ALL_OS) - targets
             cursor = end
             while remaining:
-                else_if_cfg = re.match(r"\s*else\s+if\s+cfg!\(", text[cursor:])
+                else_if_cfg = re.match(r"\s*else\s+if\s+(!?)\s*(cfg!\()", text[cursor:])
                 if else_if_cfg:
+                    handled_cfg.add(cursor + else_if_cfg.start(2))
                     cond_close = balanced_parens(text, cursor + else_if_cfg.end() - 1)
-                    branch_targets = cfg_platforms(text[cursor + else_if_cfg.end():cond_close]) & remaining
+                    branch_expr = text[cursor + else_if_cfg.end():cond_close]
+                    if else_if_cfg[1] == "!":
+                        branch_expr = f"not({branch_expr})"
+                    branch_targets = cfg_platforms(branch_expr) & remaining
                     branch_open = re.search(r"\{", text[cond_close + 1:])
                     if not branch_open:
                         break
@@ -591,7 +600,7 @@ def package_depth(platform, paths):
             "scripts/verify-packaged-features*", "scripts/ci/free-disk.sh",
         )
     else:
-        build += ("crates/ardia-app/src/control_ops/windows.rs",)
+        build += ("crates/ardia-app/src/control_ops/windows.rs", "crates/ardia-app/src/hidden_windows.rs")
     relevant = [path for path in paths if platform_path(path) in (None, platform)]
     full = any(matches(path, release) for path in relevant)
     return {"full": full, "build": full or any(platform_path(path) == platform or matches(path, build) for path in relevant)}
@@ -611,7 +620,7 @@ def main():
         )
         paths = [os.fsdecode(path) for path in changed.split(b"\0") if path]
     if args.package:
-        print(json.dumps(package_depth(args.package, paths)))
+        print(json.dumps({"full": True, "build": True} if args.full else package_depth(args.package, paths)))
         return
     data = plan(cargo_packages(), paths, args.full, code_changes(args.base, paths) if args.base else {})
     print(json.dumps(data, indent=2))

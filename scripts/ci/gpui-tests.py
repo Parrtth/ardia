@@ -982,7 +982,7 @@ def unpack_windows_tests(archive, root=REPO):
     pipe([zstd_program(), "-d", "-q", "-c", str(archive)], ["tar", "-xf", "-"], cwd=root)
 
 
-def windows_tests_manifest(packages, harnesses, executables, standard, doctests, root=REPO):
+def windows_tests_manifest(packages, harnesses, executables, standard, doctests, root=REPO, *, doctests_ran=True):
     return {
         "root": str(root),
         "packages": sorted(packages),
@@ -997,6 +997,7 @@ def windows_tests_manifest(packages, harnesses, executables, standard, doctests,
         ],
         "doctests": doctests[0],
         "ignored_doctests": doctests[1],
+        "doctests_ran": doctests_ran,
     }
 
 
@@ -1011,7 +1012,7 @@ def build_windows_tests(packages, out_dir, *, run_harnesses=False, root=REPO):
     archive = out_dir / WINDOWS_TESTS_ARCHIVE
     print(pack_windows_tests(files, archive, root), end="", flush=True)
     doctests = (0, 0) if focused else run_doctests(pkg_flags)
-    manifest = windows_tests_manifest(packages, harnesses, executables, standard, doctests, root)
+    manifest = windows_tests_manifest(packages, harnesses, executables, standard, doctests, root, doctests_ran=not focused)
     (out_dir / WINDOWS_TESTS_MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
     print(
         f"==> windows build: {len(standard)} test binaries, {len(harnesses)} harnesses, "
@@ -1020,7 +1021,7 @@ def build_windows_tests(packages, out_dir, *, run_harnesses=False, root=REPO):
     )
 
 
-def load_windows_tests(directory, packages, harnesses, root=REPO):
+def load_windows_tests(directory, packages, harnesses, root=REPO, *, require_doctests=True):
     manifest = json.loads((directory / WINDOWS_TESTS_MANIFEST).read_text())
     if os.path.normcase(manifest["root"]) != os.path.normcase(str(root)):
         raise ValueError(f"the tests were built in {manifest['root']}, not {root}, so their compiled-in paths are wrong here")
@@ -1030,6 +1031,8 @@ def load_windows_tests(directory, packages, harnesses, root=REPO):
             f"the build packed {manifest['packages']} with harnesses {manifest['harnesses']}, "
             f"but this shard tests {wanted[0]} with {wanted[1]}"
         )
+    if require_doctests and not manifest.get("doctests_ran", True):
+        raise ValueError("the build skipped doctests (focused mode), so it cannot satisfy a shard that requires doctests")
     unpack_windows_tests(directory / WINDOWS_TESTS_ARCHIVE, root)
     executables = {(pkg, target): (root / exe, root / folder) for pkg, target, exe, folder in manifest["executables"]}
     standard = [(pkg, target, tuple(kinds), root / exe, root / folder) for pkg, target, kinds, exe, folder in manifest["standard"]]
@@ -1067,7 +1070,7 @@ def run_windows(packages, output, *, run_harnesses=False, shard=(1, 1), archive=
         executables, standard = build_all_tests(pkg_flags, harnesses)
         doctests = lambda: (0, 0) if focused else run_doctests(pkg_flags)
     else:
-        executables, standard, counted = load_windows_tests(archive, packages, harnesses)
+        executables, standard, counted = load_windows_tests(archive, packages, harnesses, require_doctests=not focused)
         doctests = lambda: counted
     every_job, every_test, ignored = windows_libtest_jobs(standard, packages, focused=focused)
     jobs = every_job[index - 1::count]

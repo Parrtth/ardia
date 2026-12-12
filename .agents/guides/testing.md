@@ -433,7 +433,7 @@ the affected crates run on Windows); `focused` (`--harnesses focused`), one shar
 (including `not(unix)` and `cfg!` fallback branches) plus `gpui_windows` and `attached_windows` when a shared PR
 touches workspace, GPUI, or desktop harness files without Windows-specific code — focused runs skip doctests, while
 full runs still run them on shard 1; `none`, no Windows runner and a passing `GPUI Windows shards`
-notice, for the rest. `main`, release tags, every full plan and a pull request labelled `full-ci` (read live on a re-run) run `all`.
+notice, for the rest. `main`, release tags, explicit `--full` runs and a pull request labelled `full-ci` (read live on a re-run) run `all` across four shards; a workspace-wide PR plan (such as a `Cargo.lock` change) sets `full = true` for crate scope while keeping one `focused` Windows shard unless Windows-specific code changed.
 `GPUI Linux (x64)` is one job on a 32-vCPU Blacksmith runner that builds the test binaries once, runs them with
 nextest across every core, the doctests, the full-run shadow knockout and the attached harnesses, and saves the cache
 (`--shard 1/1`; `gpui-tests.py` still takes `--shard k/n` with nextest's `--partition count:k/n`).
@@ -448,8 +448,10 @@ lean. Add a harness to a parallel lane only when it uses its own scratch dir and
 takes key focus. The GPUI crates
 job checks the inventories against the passing reports. Tests already marked ignored are counted
 separately. `GPUI Linux (x64)` and `GPUI lint (Linux)` run on `blacksmith-32vcpu-ubuntu-2404` and
-`blacksmith-16vcpu-ubuntu-2404` with Blacksmith's cache; the Windows GPUI jobs run on GitHub's free `windows-latest`,
-whose pull requests only restore main's daily caches. `GPUI macOS (native)` runs on `blacksmith-12vcpu-macos-27`
+`blacksmith-16vcpu-ubuntu-2404` with Blacksmith's cache; `GPUI lint (Windows)` cross-compiles on
+`blacksmith-16vcpu-ubuntu-2404` with `cargo-xwin`, `GPUI Windows (x64) build` runs on
+`blacksmith-16vcpu-windows-2025` with Blacksmith's per-commit cache, and its shards unpack the build archive on
+`blacksmith-8vcpu-windows-2025`. `GPUI macOS (native)` runs on `blacksmith-12vcpu-macos-27`
 and the bundle on `blacksmith-6vcpu-macos-27`; both skip a draft pull request unless it's labelled `full-ci` or `land`; marking it
 ready for review runs them, and the Land gate refuses a draft. The Agent check workflow reads the macOS cache for
 its Xcode version.

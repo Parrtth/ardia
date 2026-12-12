@@ -187,5 +187,30 @@ test("linux-fixtures.sh fails a full run when a task's runner dies before it rep
   assert.equal(vanished.status, 1, vanished.stdout + vanished.stderr);
   assert.match(vanished.stdout, /^FAIL  ardiacore-linux-test_vanish reported no result, so it never ran or its runner died /m);
   assert.match(vanished.stdout, /^failed: .*ardiacore-linux-test_vanish/m);
+  assert.doesNotMatch(vanished.stdout, /^ok    \d+s  ardiacore-linux-tests\b/m);
   assert.doesNotMatch(vanished.stdout, /all Linux engine fixtures passed/);
+});
+
+test("linux-fixtures.sh does not print ok for chromium-ardia-tests when a Chromium runner dies before reporting", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "linux-fixtures-chromium-vanish-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "scripts/engine"), { recursive: true });
+  copyFileSync(join(REPO, "scripts/engine/linux-fixtures.sh"), join(root, "scripts/engine/linux-fixtures.sh"));
+  const put = (path, text) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  };
+  put(
+    "engine/chromium/src/chrome/browser/ardia/tests/test_ok.py",
+    "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+  );
+  put(
+    "engine/chromium/src/chrome/browser/ardia/tests/test_vanish.py",
+    "import os, signal, subprocess, unittest\nclass T(unittest.TestCase):\n    def test_vanish(self):\n        wrapper = int(subprocess.check_output(['ps', '-o', 'ppid=', '-p', str(os.getppid())]).strip())\n        os.kill(wrapper, signal.SIGKILL)\n",
+  );
+  const result = spawnSync("bash", [join(root, "scripts/engine/linux-fixtures.sh"), "--jobs", "2", "--logs", join(root, "logs")], { encoding: "utf8" });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /^FAIL  chromium-ardia-test_vanish reported no result, so it never ran or its runner died /m);
+  assert.doesNotMatch(result.stdout, /^ok    \d+s  chromium-ardia-tests$/m);
+  assert.doesNotMatch(result.stdout, /all Linux engine fixtures passed/);
 });

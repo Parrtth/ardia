@@ -1583,6 +1583,10 @@ class ScopeTest(unittest.TestCase):
                 ("", 'if cfg!(not(unix)) {}', {"windows"}),
                 ("", '#[cfg_attr(not(unix), allow(dead_code))]', {"windows"}),
                 ("[target.'cfg(not(unix))'.dependencies]\na = 1", "[target.'cfg(not(unix))'.dependencies]\na = 2", {"windows"}),
+                ('if !cfg!(target_os = "macos") {\n    return false;\n}\n', 'if !cfg!(target_os = "macos") {\n    return true;\n}\n', {"linux", "windows"}),
+                ('if !cfg!(target_os = "macos") {\n    return 1;\n} else {\n    return 2;\n}\n', 'if !cfg!(target_os = "macos") {\n    return 1;\n} else {\n    return 3;\n}\n', {"macos"}),
+                ('if cfg!(target_os = "macos") {\n    1\n} else if !cfg!(windows) {\n    2\n} else {\n    3\n}\n', 'if cfg!(target_os = "macos") {\n    1\n} else if !cfg!(windows) {\n    4\n} else {\n    3\n}\n', {"linux"}),
+                ('if !cfg!(test) {\n    let a = 1;\n}\n', 'if !cfg!(test) {\n    let a = 2;\n}\n', set()),
             ]
             paths = [f"crates/ardia-state/src/{index}.rs" for index in range(len(cases))]
             (root / paths[0]).parent.mkdir(parents=True)
@@ -1669,7 +1673,15 @@ class ScopeTest(unittest.TestCase):
             self.assertEqual(changes["crates/ardia-app/build.rs"], {"macos"})
             self.assertEqual(changes["crates/ardia-app/src/import_run.rs"], {"windows"})
             self.assertTrue(self.plan("scripts/lib/releases.sh")["run_macos_bundle"])
+            self.assertTrue(self.plan("third_party/gpui/gpui/src/app.rs")["run_macos_bundle"])
             self.assertTrue(self.planner.package_depth("windows", ["crates/ardia-app/src/control_ops/windows.rs"])["build"])
+            self.assertTrue(self.planner.package_depth("windows", ["crates/ardia-app/src/hidden_windows.rs"])["build"])
+            for pkg_os in ("linux", "windows"):
+                out = subprocess.check_output(
+                    [sys.executable, str(gpui.REPO / "scripts/ci/gpui-plan.py"), "--package", pkg_os, "--full"],
+                    text=True,
+                )
+                self.assertEqual(json.loads(out), {"full": True, "build": True})
             _, direct = gpui.scan_source_tree(root / "crates/ardia-app/src", "windows")
             self.assertIn(("adopt", "non_unix_branch"), direct)
             self.assertIn(("adopt", "cfg_macro_not_windows_fallback"), direct)
@@ -1971,6 +1983,17 @@ class WindowsArchiveTest(unittest.TestCase):
             gpui.load_windows_tests(packed, ["ardia-app", "gpui_windows"], list(gpui.WINDOWS_PLATFORM_HARNESSES), root=self.root)
         with self.assertRaisesRegex(ValueError, "compiled-in paths are wrong here"):
             gpui.load_windows_tests(packed, ["ardia-app", "gpui_windows"], harnesses, root=self.root / "elsewhere")
+        focused_dir = self.root / "focused-artifact"
+        focused_harnesses = list(gpui.WINDOWS_PLATFORM_HARNESSES)
+        focused_build, _ = self.built(focused_harnesses)
+        with patch.object(gpui, "build_all_tests", side_effect=focused_build), \
+                patch.object(gpui, "run_doctests") as focused_doctests, \
+                contextlib.redirect_stdout(io.StringIO()):
+            gpui.build_windows_tests(["gpui_windows"], focused_dir, run_harnesses="focused", root=self.root)
+        focused_doctests.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "skipped doctests"):
+            gpui.load_windows_tests(focused_dir, ["gpui_windows"], focused_harnesses, root=self.root, require_doctests=True)
+        gpui.load_windows_tests(focused_dir, ["gpui_windows"], focused_harnesses, root=self.root, require_doctests=False)
 
     def test_a_shard_from_the_archive_reports_the_build_doctests_on_shard_one_and_runs_the_gpui_windows_checks_where_asked(self):
         standard = [("gpui_windows", "gpui_windows", ("lib",), Path("w.exe"), self.root)]
@@ -1992,6 +2015,7 @@ class WindowsArchiveTest(unittest.TestCase):
             built.assert_not_called()
             doctests.assert_not_called()
             self.assertEqual(loaded.call_args.args, (self.root / "artifact", ["gpui_windows"], []))
+            self.assertEqual(loaded.call_args.kwargs, {"require_doctests": True})
             self.assertEqual(ran.call_count, int(checks))
             reports.append(json.loads(output.read_text()))
         self.assertEqual([report["doctests"] for report in reports], [89, 0])

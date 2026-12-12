@@ -104,6 +104,7 @@ jobs:
       build: ${{ steps.identity.outputs.build }}
       full: ${{ steps.depth.outputs.full }}
       package_build: ${{ steps.depth.outputs.package_build }}
+      arm64_build: ${{ steps.depth.outputs.arm64_build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -135,23 +136,25 @@ jobs:
             const { execFileSync } = require("child_process");
             let full = context.eventName !== "pull_request";
             let build = full;
+            let arm64 = full;
             if (!full) {
               const firstAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1) === 1;
               const pr = firstAttempt
                 ? context.payload.pull_request
                 : (await github.rest.pulls.get({ ...context.repo, pull_number: context.payload.pull_request.number })).data;
-              full = build = (pr.labels || []).some((label) => label.name === "full-ci");
+              full = build = arm64 = (pr.labels || []).some((label) => label.name === "full-ci");
               if (!full && process.env.BASE) {
                 try {
                   ({ full, build } = JSON.parse(execFileSync("python3", ["-I", "scripts/ci/gpui-plan.py", "--package", "windows", "--base", process.env.BASE], { encoding: "utf8" })));
                 } catch (error) {
                   core.warning(`the packaging diff failed, so this runs the full checks: ${error.message}`);
-                  full = build = true;
+                  full = build = arm64 = true;
                 }
               }
             }
             core.setOutput("full", full ? "true" : "false");
             core.setOutput("package_build", build ? "true" : "false");
+            core.setOutput("arm64_build", arm64 ? "true" : "false");
             core.info(full ? "Full run: build ArdiaApp.dll, package, smoke test and build installers."
               : build ? "Fast run: build ArdiaApp.dll, assemble and smoke test."
               : "Regular pull request: it changes no Windows packaging, platform, engine or dependency file, so Windows GPUI skips the release build, smoke test and installer. Main and the full-ci label run them.");
@@ -208,7 +211,11 @@ jobs:
         if: env.PACKAGE_BUILD != 'true'
         shell: bash
         run: |
-          echo "::notice::Windows GPUI skips the release build, smoke test and installer: this pull request changes no Windows packaging, platform, engine or dependency file. Main and the full-ci label run the full Windows build."
+          if [ "$SLUG" = arm64 ]; then
+            echo "::notice::Windows GPUI (arm64) skips pull requests without the full-ci label. Main, releases and the full-ci label build Windows Arm64."
+          else
+            echo "::notice::Windows GPUI skips the release build, smoke test and installer: this pull request changes no Windows packaging, platform, engine or dependency file. Main and the full-ci label run the full Windows build."
+          fi
       - name: Line endings as committed
         if: env.PACKAGE_BUILD == 'true'
         shell: bash
@@ -433,7 +440,7 @@ jobs:
     name: Windows GPUI (arm64)
     needs: [gate, identity]
     if: ${{ !cancelled() && needs.identity.result == 'success' && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
-    runs-on: ${{ needs.identity.outputs.package_build == 'true' && 'windows-11-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.identity.outputs.arm64_build == 'true' && 'windows-11-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -442,7 +449,7 @@ jobs:
       TARGET: aarch64-pc-windows-msvc
       SMOKE: "false"
       FULL: ${{ needs.identity.outputs.full }}
-      PACKAGE_BUILD: ${{ needs.identity.outputs.package_build }}
+      PACKAGE_BUILD: ${{ needs.identity.outputs.arm64_build }}
       VERSION: ${{ needs.identity.outputs.version }}
       BUILD: ${{ needs.identity.outputs.build }}
       CARGO_TERM_COLOR: never

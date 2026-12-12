@@ -381,22 +381,29 @@ test("GPUI aggregators allow planned skips and reject missing jobs and failed re
 });
 
 test("linux.yml and windows.yml skip the package build of a regular pull request on a free runner and keep the job green", () => {
-  for (const [name, jobs, builder] of [
-    ["linux.yml", ["gpui-x64"], "blacksmith-32vcpu-ubuntu-2404"],
-    ["windows.yml", ["gpui-x64", "gpui-arm64"], null],
+  for (const [name, jobs] of [
+    ["linux.yml", [["gpui-x64", "package_build", "blacksmith-32vcpu-ubuntu-2404"]]],
+    ["windows.yml", [["gpui-x64", "package_build", "blacksmith-8vcpu-windows-2025"], ["gpui-arm64", "arm64_build", "windows-11-arm"]]],
   ]) {
     const text = workflow(name);
     assert.match(text, /^      package_build: \$\{\{ steps\.depth\.outputs\.package_build \}\}$/m);
     assert.match(text, /core\.setOutput\("package_build", build \? "true" : "false"\);/);
-    assert.match(text, /full = build = \(pr\.labels \|\| \[\]\)\.some\(\(label\) => label\.name === "full-ci"\);/, `${name}: full-ci runs everything`);
-    assert.match(text, /full = build = true;\n/, `${name}: a diff that fails runs everything`);
-    for (const id of jobs) {
+    if (name === "windows.yml") {
+      assert.match(text, /^      arm64_build: \$\{\{ steps\.depth\.outputs\.arm64_build \}\}$/m);
+      assert.match(text, /core\.setOutput\("arm64_build", arm64 \? "true" : "false"\);/);
+      assert.match(text, /full = build = arm64 = \(pr\.labels \|\| \[\]\)\.some\(\(label\) => label\.name === "full-ci"\);/, `${name}: full-ci runs everything`);
+      assert.match(text, /full = build = arm64 = true;\n/, `${name}: a diff that fails runs everything`);
+    } else {
+      assert.match(text, /full = build = \(pr\.labels \|\| \[\]\)\.some\(\(label\) => label\.name === "full-ci"\);/, `${name}: full-ci runs everything`);
+      assert.match(text, /full = build = true;\n/, `${name}: a diff that fails runs everything`);
+    }
+    for (const [id, output, builder] of jobs) {
       const job = text.match(new RegExp(`^  ${id}:\\n((?: {4}[^\\n]*\\n|\\n)+)`, "m"))?.[1];
       assert.ok(job, `${name} has a ${id} job`);
-      const runner = job.match(/^    runs-on: \$\{\{ needs\.identity\.outputs\.package_build == 'true' && '([^']+)' \|\| 'ubuntu-24\.04' \}\}$/m);
+      const runner = job.match(new RegExp(`^    runs-on: \\$\\{\\{ needs\\.identity\\.outputs\\.${output} == 'true' && '([^']+)' \\|\\| 'ubuntu-24\\.04' \\}\\}$`, "m"));
       assert.ok(runner, `${name} ${id} picks a free runner when it builds nothing`);
-      if (builder) assert.equal(runner[1], builder);
-      assert.match(job, /^      PACKAGE_BUILD: \$\{\{ needs\.identity\.outputs\.package_build \}\}$/m);
+      assert.equal(runner[1], builder);
+      assert.match(job, new RegExp(`^      PACKAGE_BUILD: \\$\\{\\{ needs\\.identity\\.outputs\\.${output} \\}\\}$`, "m"));
     }
     const steps = text.slice(text.indexOf("\n  gpui-x64:\n"));
     const build = steps.indexOf("        id: build\n");

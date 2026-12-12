@@ -142,8 +142,10 @@ done <<<"$(awk '$2 != "module" && $2 != "chromium"' <<<"$results")"
 
 if [ -n "$chromium_modules" ]; then
   chromium_results=$(awk '$2 == "chromium"' <<<"$results")
+  chromium_expected=$(wc -w <<<"$chromium_modules" | tr -d ' ')
+  chromium_reported=$(awk 'NF { count++ } END { print count + 0 }' <<<"$chromium_results")
   chromium_failures=$(awk '$1 != 0 { print $3 }' <<<"$chromium_results")
-  if [ -z "$chromium_failures" ]; then
+  if [ -z "$chromium_failures" ] && [ "$chromium_reported" -eq "$chromium_expected" ]; then
     finished=$(awk 'BEGIN { last = 0 } $5 > last { last = $5 } END { print last }' <<<"$chromium_results")
     echo "ok    $(( finished - started ))s  chromium-ardia-tests"
     sort -k4,4nr <<<"$chromium_results" | awk 'NR <= 5 { sub(/^chromium-ardia-/, "", $3); print "        " $4 "s  " $3 }'
@@ -158,8 +160,10 @@ fi
 
 if [ -n "$modules" ]; then
   module_results=$(awk '$2 == "module"' <<<"$results")
+  module_expected=$(wc -w <<<"$modules" | tr -d ' ')
+  module_reported=$(awk 'NF { count++ } END { print count + 0 }' <<<"$module_results")
   module_failures=$(awk '$1 != 0 { print $3 }' <<<"$module_results")
-  if [ -z "$module_failures" ]; then
+  if [ -z "$module_failures" ] && [ "$module_reported" -eq "$module_expected" ]; then
     finished=$(awk 'BEGIN { last = 0 } $5 > last { last = $5 } END { print last }' <<<"$module_results")
     echo "ok    $(( finished - started ))s  ardiacore-linux-tests ($(wc -l <<<"$module_results" | tr -d ' ') modules, shard $shard of $shards)"
     sort -k4,4nr <<<"$module_results" | awk 'NR <= 5 { sub(/^ardiacore-linux-/, "", $3); print "        " $4 "s  " $3 }'

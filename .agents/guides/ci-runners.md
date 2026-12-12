@@ -11,7 +11,7 @@ still need more cores, Xcode 27 or a sticky disk.
 | `ubuntu-24.04` | 4 vCPU, 16 GB | the Land gate, vouch, CLA, stale, the PR shepherd, caches, every `gate`, `changes`, `plan`, `identity`, `coverage`, `tables` and verdict job, `checks.yml`, conventions, deploys, symbolication, the engine bots, `rust.yml`'s Linux jobs, `gpui.yml`'s `GPUI Linux shards` check, the `linux.yml` and `windows.yml` GPUI jobs of a pull request that skips the package build, the Android app and lab APK, Linux engine fixtures, the Windows source pack, the release's `preflight`, `checks`, `linux-sign`, `linux-rpm-sign`, `windows-sign`, `publish`, `intel-publish` and `aur`, the iPhone release's App Store Connect jobs, `scripts/agent/run --runner ubuntu` |
 | `macos-26` | M1, 3 vCPU, 7 GB | `core-rs (macos-latest)`, `scripts/agent/run` on CI (its default `macos` runner) |
 | `windows-latest` | 4 vCPU, 16 GB | `core-rs (windows-latest)`, `scripts/agent/run --runner windows` |
-| `windows-11-arm` | 4 vCPU, 16 GB | the Windows Arm64 GPUI build, `scripts/agent/run --runner windows-arm` |
+| `windows-11-arm` | 4 vCPU, 16 GB | the Windows Arm64 GPUI build (on `main`, releases and `full-ci` pull requests), `scripts/agent/run --runner windows-arm` |
 
 Linux jobs pin `ubuntu-24.04`, the release Blacksmith's `ubuntu-2404` image mirrors. `ubuntu-latest` is Ubuntu
 26.04 now, whose system binaries link libraries the Linux packaging tests don't map (`libselinux.so.1`,
@@ -34,7 +34,7 @@ runners with fewer than 6 cores `gpui-tests.py` builds the test binaries before 
 | `blacksmith-16vcpu-windows-2025` | `gpui.yml` `windows-build` (compiles the Windows GPUI test binaries once and packs them for the shards, with Blacksmith per-commit Cargo caching) |
 | `blacksmith-8vcpu-windows-2025` | `gpui.yml` `windows` shards (unpacks and executes the `windows-build` archive at the matching workspace path) and `windows.yml` `gpui-x64` whenever it builds the packages |
 | `blacksmith-12vcpu-macos-27` | `gpui.yml` `macos` (skipped on a draft pull request like `bundle`), `ios-release.yml` `release`, `engine-ci.yml` `pr-mac` and `main-mac`, `engine-seed-mac.yml` `chunk`, `release.yml` `build` and `intel-build` |
-| `blacksmith-6vcpu-macos-27` | `gpui.yml` `bundle` (runs whenever `macos` does and uploads a pull request's debug, mock-engine `Ardia-<head SHA>-macos-dmg` for 14 days, whose `README.txt` and job summary give the scratch-folder `open` command it needs to start; skipped with `macos` on a draft pull request unless it's labelled `full-ci` or `land`; `ready_for_review` runs them), `ios.yml` `app` and `packages` (on a pull request each only when `ios.yml`'s `changes` job, `scripts/ci/ios-changes.sh`, finds its inputs changed; pushes to `main` and pull requests labelled `full-ci` or `land` set `IOS_FULL=true` and run both), `release.yml` `checks-macos`, `sign` and `intel-sign` (they mostly wait on `codesign` and `notarytool`) |
+| `blacksmith-6vcpu-macos-27` | `gpui.yml` `bundle` (gated by `run_macos_bundle` on macOS, UI, app, engine, webkit, shared `gpui`/`gpui_platform`, and macOS bundle-packaging paths rather than every `macos` native test run; uploads a pull request's debug, mock-engine `Ardia-<head SHA>-macos-dmg` for 14 days, whose `README.txt` and job summary give the scratch-folder `open` command it needs to start; skipped with `macos` on a draft pull request unless it's labelled `full-ci` or `land`; `ready_for_review` runs them), `ios.yml` `app` and `packages` (on a pull request each only when `ios.yml`'s `changes` job, `scripts/ci/ios-changes.sh`, finds its inputs changed; pushes to `main` and pull requests labelled `full-ci` or `land` set `IOS_FULL=true` and run both), `release.yml` `checks-macos`, `sign` and `intel-sign` (they mostly wait on `codesign` and `notarytool`) |
 | `blacksmith-6vcpu-macos-26` | `release.yml` `gpui-smoke` and `gpui-update-smoke` (an unlocked desktop session for Accessibility and ScreenCaptureKit; Blacksmith's `macos-27` image boots with `CGSSessionScreenIsLocked=1`) |
 
 The GPUI Linux jobs moved back to Blacksmith for pull request wall-clock time (#8732). On `ubuntu-24.04` the two
@@ -44,13 +44,14 @@ and runs them under nextest, Clippy runs on 16 vCPU, both link with mold (`use_m
 with the dev packages), and their caches live in Blacksmith's cache instead of GitHub's. `linux.yml` links through
 `cargo-zigbuild`'s zig, so it keeps lld.
 
-`linux.yml` and `windows.yml` build the release app, package it and smoke test it on `main`, on a release, on a pull
+`linux.yml` and `windows.yml` build the release x64 app, package it and smoke test it on `main`, on a release, on a pull
 request labelled `full-ci`, and on a pull request whose diff touches a packaging, platform, engine or dependency path
 (each `identity` job's `BUILD` list: the platform's `scripts/`, its workflow, `engine/`, `crates/ardia-engine`,
 `crates/ardia-app-host`, its `gpui_` backend, any `crates/**/*linux*` or `*windows*` file, `Cargo.lock`,
 `rust-toolchain.toml`, `version.env` and the helpers those builds run). The installers and the multi-distro install
-tests also need a `FULL` path: the platform's `scripts/`, its workflow or `engine/`. Any other pull request runs
-`Linux GPUI (x64)`, `Windows GPUI (x64)` and `Windows GPUI (arm64)` on `ubuntu-24.04` as one notice step, so the
+tests also need a `FULL` path: the platform's `scripts/`, its workflow or `engine/`. `Windows GPUI (arm64)` builds on
+`main`, releases, and pull requests labelled `full-ci`, and runs the fast notice skip on `ubuntu-24.04` for regular pull
+requests. Any other pull request runs `Linux GPUI (x64)`, `Windows GPUI (x64)` and `Windows GPUI (arm64)` on `ubuntu-24.04` as one notice step, so the
 check names stay and pass while `GPUI lint`, `GPUI Linux` and `GPUI lint (Windows)` build and test what it changed.
 
 `GPUI macOS (native)` stays on 12 vCPU because its Rust build doesn't scale down: on 6 vCPU its median run took
@@ -90,12 +91,12 @@ execution environment.
   `<prefix>-rust-<toolchain>-{main-<lockfiles hash>-<UTC day or commit> | pr-<N>-<lockfiles hash>}`. A run restores
   main's cache of its own lockfile first and then main's newest cache of the same toolchain (`<prefix>-rust-<toolchain>-main-`,
   never a pull request's), so a `Cargo.lock` bump rebuilds only the crates it changed. `rust-env` picks the save policy
-  from `RUNNER_ENVIRONMENT`. Blacksmith runners (Linux and macOS) don't report `github-hosted`, so they save on every
-  `main` push (keyed by commit) and on pull requests that change the lockfile. Blacksmith's Linux runners keep those in
+  from `RUNNER_ENVIRONMENT`. Blacksmith runners (Linux, macOS and Windows x64) don't report `github-hosted`, so they save on every
+  `main` push (keyed by commit) and on pull requests that change the lockfile. Blacksmith's Linux and Windows runners keep those in
   Blacksmith's own cache, and its macOS runners keep them in GitHub's repository cache (30 GB since December 2026).
-  GitHub-hosted runners (the Windows jobs) share that cache, so there pull requests only restore, and `main` saves one cache per UTC day and
+  GitHub-hosted runners (`windows-11-arm`, `core-rs`) share that cache, so there pull requests only restore, and `main` saves one cache per UTC day and
   lockfile (keyed by day, so concurrent `main` runs race for one entry and the loser skips). The Windows GPUI
-  tests compile once in `GPUI Windows (x64) build`, which alone restores and saves that cache; its shards unpack the build's archive. The `Caches` workflow keeps only `main`'s newest copy of each, one prefix per architecture
+  tests compile once in `GPUI Windows (x64) build` on `blacksmith-16vcpu-windows-2025`, which alone restores and saves that cache; its shards on `blacksmith-8vcpu-windows-2025` unpack the build's archive. The `Caches` workflow keeps only `main`'s newest copy of each, one prefix per architecture
   (`--main-only` and `--newest-only` in `caches.yml`, checked by `scripts/ci/prune-caches.test.mjs`), and deletes the
   GPUI Linux prefixes outright (`--drop-prefix`), since only Blacksmith saves those now. A full GitHub cache budget turns
   every save read-only ("Cache reservation failed: You have reached your configured budget"), which is why the
