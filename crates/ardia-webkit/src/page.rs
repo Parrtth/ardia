@@ -336,7 +336,7 @@ pub const PAGE_SCRIPT: &str = r#"(() => {
   };
   const soon = () => { if (!queued) { queued = true; setTimeout(send, 50); } };
   send();
-  addEventListener("load", soon);
+  addEventListener("load", soon); addEventListener("pageshow", (event) => { if (event.persisted) { last = null; soon(); } });
   try { new MutationObserver(soon).observe(document.head || document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["href", "rel"] }); } catch (e) {}
 })();"#;
 

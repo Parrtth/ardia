@@ -27,3 +27,4 @@ pub mod site_sync;
 pub mod swap;
 pub mod tabs;
 pub mod telemetry;
+mod visits;

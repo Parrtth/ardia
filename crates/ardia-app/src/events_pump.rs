@@ -942,7 +942,7 @@ impl AppCoordinator {
         }
     }
 
-    fn record_visit(
+    pub(crate) fn record_visit(
         &self,
         tab: &TabId,
         title: &str,

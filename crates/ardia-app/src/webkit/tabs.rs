@@ -158,7 +158,6 @@ pub struct WebKitBook {
     probing_video: HashSet<TabId>,
     confirms: HashMap<u64, oneshot::Sender<bool>>,
     next_confirm: u64,
-    visited: HashMap<TabId, String>,
     pub(crate) applied_zoom: HashMap<TabId, f64>,
     applied_muted: HashMap<TabId, bool>,
     stores: HashMap<TabId, (String, bool)>,
@@ -398,7 +397,6 @@ impl AppCoordinator {
         self.leave_webkit_site(tab);
         self.webkit_services_closed(tab);
         let mut bridge = self.bridge.lock();
-        bridge.webkit.visited.remove(tab);
         bridge.webkit.applied_zoom.remove(tab);
         bridge.webkit.applied_muted.remove(tab);
         bridge.webkit.stores.remove(tab);
@@ -705,6 +703,9 @@ impl AppCoordinator {
         if (moved || restored) && !blank {
             update.url = Some(nav.url.clone());
             self.forget_icon_left_behind(tab, &nav.url, &mut update);
+            if listed.favicon.is_some() && update.favicon.is_none() {
+                self.move_webkit_icon_with_its_document(tab, &nav.url);
+            }
         }
         if nav.title.is_empty() || blank {
             update.title = None;
@@ -746,7 +747,7 @@ impl AppCoordinator {
                         &nav.committed_url,
                     );
                 }
-                self.note_webkit_visit(&tab, &nav);
+                self.note_webkit_visit(&tab, &nav, listed.live.loading && !nav.loading);
                 crate::control_events::note_webkit_navigation(
                     &self.store().snapshot(),
                     &tab,
@@ -792,7 +793,7 @@ impl AppCoordinator {
                 self.note_document(&tab, PageEngine::Webkit);
                 self.note_document_committed_for_file_arms();
                 crate::control_events::note_webkit_commit(&tab);
-                self.bridge.lock().webkit.visited.remove(&tab);
+                self.webkit_document_committed(&tab);
                 self.webkit_services_committed(&tab);
             }
             WebKitEvent::PendingLoadEnded => self.finish_webkit_load(&tab),
@@ -810,9 +811,7 @@ impl AppCoordinator {
                     self.dispatch_quietly(Action::SetZoom { tab, zoom });
                 }
             }
-            WebKitEvent::Icons(icons) => {
-                self.favicon_for_tab(tab, icons.into_iter().next());
-            }
+            WebKitEvent::Icons(icons) => self.webkit_icons(&tab, icons),
             WebKitEvent::FindMatches(count, active) => {
                 let current = listed.live.find.clone();
                 if current.open {
@@ -996,32 +995,6 @@ impl AppCoordinator {
             None => page::drop_held(held),
         }
         self.mark_dirty();
-    }
-
-    fn note_webkit_visit(&self, tab: &TabId, nav: &WebKitNavigation) {
-        let web = nav.url.starts_with("https://") || nav.url.starts_with("http://");
-        if !web || nav.url != nav.committed_url || nav.title.is_empty() {
-            return;
-        }
-        let state = self.store().snapshot();
-        let Some(listed) = state.tab(tab.as_str()) else {
-            return;
-        };
-        if listed.is_incognito() {
-            return;
-        }
-        let key = format!("{}\n{}", nav.url, nav.title);
-        let fresh = self.bridge.lock().webkit.visited.get(tab) != Some(&key);
-        if !fresh {
-            return;
-        }
-        self.bridge.lock().webkit.visited.insert(tab.clone(), key);
-        self.dispatch_quietly(Action::RecordVisit {
-            profile: listed.profile_id.clone(),
-            url: nav.url.clone(),
-            title: nav.title.clone(),
-            favicon: listed.favicon.clone(),
-        });
     }
 
     pub(crate) fn note_engine_event(&self, event: &EngineEvent) {
@@ -2752,7 +2725,6 @@ pub(super) fn retain_open_webkit_tabs(book: &mut WebKitBook, state: &BrowserStat
     book.documents.retain(|tab, _| open(tab));
     book.reported_urls.retain(|tab, _| open(tab));
     book.probing_video.retain(open);
-    book.visited.retain(|tab, _| open(tab));
     book.applied_muted.retain(|tab, _| open(tab));
     book.stores.retain(|tab, _| open(tab));
     book.finding.retain(|tab, _| open(tab));
