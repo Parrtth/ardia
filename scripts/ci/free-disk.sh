@@ -20,6 +20,7 @@ if [ "$before" -ge "${FREE_DISK_MIN_GB:-40}" ]; then
   exit 0
 fi
 started=$SECONDS
+sudo mount -o remount,nodiscard / 2>/dev/null || true
 for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
   /usr/share/swift /usr/local/share/powershell /usr/local/julia*; do
   [ -e "$dir" ] && sudo rm -rf "$dir" &

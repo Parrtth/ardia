@@ -956,10 +956,11 @@ test("on Windows the Agent check workflow uses the MSVC toolchain, lld-link, and
     assert.match(toolchain, new RegExp(`echo "${name}=${value}"`), `${name} matches gpui.yml's Windows job, so its cache is reused`);
   }
   const optLevel = windowsJob.match(/CARGO_PROFILE_TEST_OPT_LEVEL: "([^"]*)"/)[1];
+  const literalOptLevel = workflowText.match(/^      CARGO_PROFILE_TEST_OPT_LEVEL: "(\d)"$/m);
   const jobOptLevel = workflowText.match(/^      CARGO_PROFILE_TEST_OPT_LEVEL: \$\{\{ inputs\.runner == '(\w+)' && '(\d)' \|\| '(\d)' \}\}$/m);
-  assert.ok(jobOptLevel, "the job env picks the test opt-level per runner");
+  assert.ok(literalOptLevel || jobOptLevel, "the job env sets the test opt-level");
   for (const runner of ["windows", "windows-arm"]) {
-    const value = runner === jobOptLevel[1] ? jobOptLevel[2] : jobOptLevel[3];
+    const value = literalOptLevel ? literalOptLevel[1] : runner === jobOptLevel[1] ? jobOptLevel[2] : jobOptLevel[3];
     assert.equal(value, optLevel, `${runner} starts at gpui.yml's Windows test opt-level, so the Toolchain step's package overrides see it`);
   }
   assert.doesNotMatch(toolchain, /CARGO_PROFILE_TEST_OPT_LEVEL=/, "a later-step opt-level would skip the package overrides gpui.yml's Windows job builds with");

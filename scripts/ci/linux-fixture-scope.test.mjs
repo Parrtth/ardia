@@ -142,6 +142,36 @@ test("linux-fixtures.sh runs the Chromium suite and the ardiacore-linux modules 
   assert.match(together.stdout, /^all Linux engine fixtures passed \(shard 1 of 1\)$/m);
 });
 
+test("linux-fixtures.sh runs chromium-ardia-tests modules in parallel across the unified pool", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "linux-fixtures-chromium-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "scripts/engine"), { recursive: true });
+  copyFileSync(join(REPO, "scripts/engine/linux-fixtures.sh"), join(root, "scripts/engine/linux-fixtures.sh"));
+  const put = (path, text) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  };
+  for (const name of ["a", "b"]) {
+    put(
+      `engine/chromium/src/chrome/browser/ardia/tests/test_${name}.py`,
+      "import pathlib, time, unittest\n"
+      + `MINE = pathlib.Path(__file__).parent / 'started_${name}'\n`
+      + `OTHER = pathlib.Path(__file__).parent / 'started_${name === "a" ? "b" : "a"}'\n`
+      + "class T(unittest.TestCase):\n"
+      + "    def test_parallel(self):\n"
+      + "        MINE.write_text('1')\n"
+      + "        deadline = time.monotonic() + 3.0\n"
+      + "        while not OTHER.exists() and time.monotonic() < deadline:\n"
+      + "            time.sleep(0.02)\n"
+      + "        self.assertTrue(OTHER.exists())\n",
+    );
+  }
+  const result = spawnSync("bash", [join(root, "scripts/engine/linux-fixtures.sh"), "--jobs", "2", "--logs", join(root, "logs")], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^ok    \d+s  chromium-ardia-tests$/m);
+  assert.match(result.stdout, /all Linux engine fixtures passed \(shard 1 of 1\)/);
+});
+
 test("linux-fixtures.sh fails a full run on any failed module or suite and names it", (t) => {
   const run = fullRunner(t);
   const broken = run(2, { FIXTURE_BREAK: "1" });

@@ -13,21 +13,38 @@ log="$(mktemp "${RUNNER_TEMP:-/tmp}/apt-install.XXXXXX")"
 trap 'rm -f "$log"' EXIT
 archives=/var/cache/apt/archives
 lists=/var/lib/apt/lists
-apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o APT::Keep-Downloaded-Packages=true)
+apt_options=(
+  -o Acquire::Retries=3
+  -o Acquire::http::Timeout=30
+  -o APT::Keep-Downloaded-Packages=true
+  -o Acquire::Languages=none
+  -o Acquire::PDiffs=false
+  -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
+  -o Acquire::IndexTargets::deb::DEP-11-icons::DefaultEnabled=false
+  -o Acquire::IndexTargets::deb::DEP-11-icons-small::DefaultEnabled=false
+  -o Acquire::IndexTargets::deb::DEP-11-icons-hidpi::DefaultEnabled=false
+  -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+  -o DPkg::Options::=--force-unsafe-io
+)
 
 apt_get() {
-  local started=$SECONDS status=0
+  local action=$1 started=$SECONDS status=0
+  shift
   { sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" -q "$@"; } >"$log" 2>&1 || status=$?
   grep -E '^(Need to get|Fetched|E:|Err:|W: Failed)' "$log" | sed 's/^/    /' || true
-  echo "  apt-get $1: $((SECONDS - started)) s (exit $status)"
+  echo "  apt-get $action: $((SECONDS - started)) s (exit $status)"
   [ "$status" = 0 ] || tail -20 "$log" | sed 's/^/    /'
   return "$status"
 }
 update() {
-  apt_get update --allow-releaseinfo-change || return
+  local sources=()
+  if [ -r /etc/apt/sources.list.d/ubuntu.sources ]; then
+    sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+  fi
+  apt_get update ${sources[@]+"${sources[@]}"} update --allow-releaseinfo-change || return
   grep -qE '^(Err:|W: Failed|W: Some index files failed)' "$log" || fetched_at="$(date +%s)"
 }
-install() { apt_get install -y --no-install-recommends "$@"; }
+install() { apt_get install install -y --no-install-recommends "$@"; }
 
 max_age=$(( ${ARDIA_APT_LISTS_MAX_DAYS:-6} * 86400 ))
 fetched_at=0

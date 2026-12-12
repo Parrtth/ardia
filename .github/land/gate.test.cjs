@@ -103,14 +103,22 @@ test("a failed or cancelled check fails the gate, a skipped one doesn't", () => 
   assert.equal(evalGate({ contexts: [...green(), run("GPUI", "GPUI crates", { conclusion: "NEUTRAL" })] }).state, "success");
 });
 
-test("a focused GPUI PR can skip the bundle and desktop harness checks", () => {
+test("scoped desktop checks accept planned skips but every aggregate must pass", () => {
+  const aggregates = ["GPUI crates", "GPUI Linux shards", "GPUI Windows shards"];
+  const skipped = ["GPUI macOS bundle", "GPUI macOS (native)", "GPUI Windows (x64) shard 1", "GPUI lint (Windows)"];
   const contexts = [
     ...green(),
-    run("GPUI", "GPUI crates", { conclusion: "SUCCESS" }),
-    ...["GPUI macOS bundle", "GPUI attached (Linux x64)", "GPUI attached (Windows x64)"]
-      .map((name) => run("GPUI", name, { conclusion: "SKIPPED" })),
+    ...aggregates.map((name) => run("GPUI", name, { suiteId: 50 })),
+    ...skipped.map((name) => run("GPUI", name, { suiteId: 50, conclusion: "SKIPPED" })),
+    run("Linux", "Linux GPUI (x64)"),
+    run("Windows", "Windows GPUI (x64)", { suiteId: 60 }),
+    run("Windows", "Windows GPUI (arm64)", { suiteId: 60 }),
   ];
   assert.equal(evalGate({ contexts }).state, "success");
+  for (const name of aggregates) {
+    const failed = contexts.map((check) => check.name === name ? { ...check, conclusion: "FAILURE" } : check);
+    assert.equal(evalGate({ contexts: failed }).state, "failure", name);
+  }
 });
 
 test("a running check waits, and a failure outranks it", () => {

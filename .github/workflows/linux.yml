@@ -3,19 +3,7 @@ name: Linux
 on:
   pull_request:
     paths: &linux
-      - "crates/ardia-app/**"
-      - "crates/ardia-app-host/**"
-      - "crates/ardia-engine/**"
-      - "crates/ardia-import-readers/**"
-      - "crates/ardia-fs/**"
-      - "crates/ardia-sync/**"
-      - "crates/ardia-webkit/**"
-      - "crates/ardia-profile/**"
-      - "crates/ardia-shell/**"
-      - "crates/ardia-state/**"
-      - "crates/ardia-telemetry/**"
-      - "crates/ardia-theme/**"
-      - "crates/ardia-ui/**"
+      - "crates/**"
       - "third_party/gpui/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -42,24 +30,20 @@ on:
       - "scripts/verify-packaged-features.test.mjs"
       - "scripts/verify-packaged-features-client.c"
       - "scripts/lib/instance.mjs"
-      - "scripts/ci/gpui-linux-dev-packages.sh"
+      - "scripts/ci/gpui-linux-*"
+      - "scripts/ci/linux-*"
       - "scripts/release/official-plugins.py"
       - ".github/workflows/linux.yml"
       - "scripts/ci/rustup.sh"
+      - "scripts/ci/gpui-plan.py"
       - ".github/actions/linux-setup/**"
       - ".github/actions/linux-update-verify/**"
       - ".github/actions/rust-env/**"
       - ".github/actions/rust-cache-save/**"
+      - ".github/actions/tune-runner/**"
       - ".github/actions/ubo/**"
       - "scripts/ci/free-disk.sh"
-      - "!**/*.mm"
-      - "!**/*.swift"
-      - "!**/*_macos.rs"
-      - "!crates/ardia-app/swift/**"
-      - "!crates/ardia-app/tests/macos_integration/**"
-      - "!third_party/gpui/gpui_macos/**"
-      - "engine/chromium/src/chrome/browser/ardia/**/*.mm"
-      - "engine/ardiacore/src/ardia/core/**/*.mm"
+      - "scripts/ci/tune-runner.sh"
   push:
     branches: [main]
     paths: *linux
@@ -137,7 +121,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
-          sparse-checkout: version.env
+          sparse-checkout: |
+            version.env
+            scripts/ci/gpui-plan.py
           sparse-checkout-cone-mode: false
       - id: identity
         env:
@@ -158,39 +144,6 @@ jobs:
           retries: 3
           script: |
             const { execFileSync } = require("child_process");
-            const FULL = ["scripts/linux", ".github/workflows/linux.yml", ".github/actions/linux-setup", ".github/actions/linux-update-verify", "engine"];
-            const BUILD = [
-              ...FULL,
-              ".github/actions/ubo",
-              ".github/actions/rust-env",
-              ".github/actions/rust-cache-save",
-              "crates/ardia-engine",
-              "crates/ardia-app-host",
-              "third_party/gpui/gpui_linux",
-              ":(glob)crates/**/*linux*",
-              ":(glob)crates/**/*linux*/**",
-              "packages/ardiacore",
-              "packages/core-rs/Cargo.toml",
-              "packages/core-rs/Cargo.lock",
-              "packages/core-rs/rust-toolchain.toml",
-              "packages/core-rs/crates/ardia-update-verify",
-              "packages/core-rs/crates/ardia-update-core",
-              "packages/core-rs/crates/ardia-crypto",
-              "Cargo.toml",
-              "Cargo.lock",
-              "rust-toolchain.toml",
-              "version.env",
-              "apps/cli/install.sh",
-              "apps/browser/official-plugins.json",
-              "scripts/release/official-plugins.py",
-              "scripts/verify-packaged-features.mjs",
-              "scripts/verify-packaged-features.test.mjs",
-              "scripts/verify-packaged-features-client.c",
-              "scripts/lib/instance.mjs",
-              "scripts/ci/gpui-linux-dev-packages.sh",
-              "scripts/ci/rustup.sh",
-              "scripts/ci/free-disk.sh",
-            ];
             let full = context.eventName !== "pull_request";
             let build = full;
             if (!full) {
@@ -200,10 +153,8 @@ jobs:
                 : (await github.rest.pulls.get({ ...context.repo, pull_number: context.payload.pull_request.number })).data;
               full = build = (pr.labels || []).some((label) => label.name === "full-ci");
               if (!full && process.env.BASE) {
-                const touches = (paths) => execFileSync("git", ["diff", "--name-only", process.env.BASE, "HEAD", "--", ...paths], { encoding: "utf8" }).trim().length > 0;
                 try {
-                  full = touches(FULL);
-                  build = full || touches(BUILD);
+                  ({ full, build } = JSON.parse(execFileSync("python3", ["-I", "scripts/ci/gpui-plan.py", "--package", "linux", "--base", process.env.BASE], { encoding: "utf8" })));
                 } catch (error) {
                   core.warning(`the packaging diff failed, so this runs the full checks: ${error.message}`);
                   full = build = true;
@@ -214,7 +165,7 @@ jobs:
             core.setOutput("package_build", build ? "true" : "false");
             core.info(full ? "Full run: build libardia_app.so, package all formats, smoke test and run install tests."
               : build ? "Fast run: build libardia_app.so, package tarball/.deb/.AppImage and smoke test."
-              : "Regular pull request: it changes no Linux packaging, platform, engine or dependency file, so Linux GPUI skips the release build, packaging and smoke test. GPUI lint and GPUI Linux still build and test every crate it changes; main and the full-ci label run them.");
+              : "Regular pull request: it changes no Linux packaging, platform, engine or dependency file, so Linux GPUI skips the release build, packaging and smoke test. Main and the full-ci label run them.");
 
   gpui-x64:
     name: Linux GPUI (x64)
@@ -238,13 +189,18 @@ jobs:
       - name: Skip the package build on a regular pull request
         if: env.PACKAGE_BUILD != 'true'
         run: |
-          echo "::notice::Linux GPUI skips the release build, packaging and smoke test: this pull request changes no Linux packaging, platform, engine or dependency file. GPUI lint and GPUI Linux build and test the crates it changes; main and the full-ci label run the full Linux build."
+          echo "::notice::Linux GPUI skips the release build, packaging and smoke test: this pull request changes no Linux packaging, platform, engine or dependency file. Main and the full-ci label run the full Linux build."
+      - name: Parallel checkout
+        if: env.PACKAGE_BUILD == 'true'
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: env.PACKAGE_BUILD == 'true'
         with:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
+      - uses: ./.github/actions/tune-runner
+        if: env.PACKAGE_BUILD == 'true'
       - name: Free disk
         if: env.PACKAGE_BUILD == 'true'
         run: scripts/ci/free-disk.sh

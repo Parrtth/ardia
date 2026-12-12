@@ -4,58 +4,57 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-FULL = (
-    "Cargo.toml",
-    "Cargo.lock",
-    "*/Cargo.toml",
-    "*/Cargo.lock",
-    "rust-toolchain.toml",
-    "rustfmt.toml",
-    "clippy.toml",
-    "third_party/*",
-    ".github/workflows/*",
-    ".github/actions/rust-*",
-    "scripts/ci/rustup.sh",
-    "scripts/ci/gpui-*",
-    "scripts/gpui-checks.sh",
-    "scripts/lib/runtime-shaders.sh",
+WORKSPACE = (
+    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", "clippy.toml",
+    ".github/workflows/gpui.yml", ".github/actions/rust-*", "scripts/ci/rustup.sh",
+    "scripts/ci/gpui-*", "scripts/gpui-checks.sh", "scripts/lib/runtime-shaders.sh",
 )
 MAC_ONLY = (
-    "crates/ardia-app/swift/*",
-    "crates/ardia-app/tests/macos_integration/*",
-    "*.mm",
-    "*.swift",
-    "*_macos.rs",
-    "scripts/build-gpui-macos*",
+    "third_party/gpui/gpui_macos/*", "third_party/gpui/gpui_apple/*",
+    "crates/ardia-app/swift/*", "crates/ardia-app/tests/macos_integration/*",
+    "crates/ardia-app/tests/native_windows.rs", "crates/ardia-app/tests/webkit_*.rs",
+    "crates/ardia-app/tests/applescript_main_thread.rs", "crates/ardia-app/tests/hosted_input.rs",
+    "crates/ardia-app/tests/password_popover.rs", "crates/ardia-app/tests/quit_question_attached.rs",
+    "crates/ardia-engine/tests/appkit_main_thread.rs", "crates/ardia-engine/tests/framework_load.rs",
+    "*/macos/*", "*_macos.rs", "*_mac.rs",
+    "*.mm", "*.swift", "scripts/build-gpui-macos*", "scripts/ci/metal-toolchain.sh", "scripts/ci/xcode-cache-build.sh",
 )
-WINDOWS_PATHS = (
-    "crates/*windows*",
-    "third_party/*windows*",
-    "Cargo.toml",
-    "Cargo.lock",
-    "rust-toolchain.toml",
-    ".github/workflows/gpui.yml",
-    ".github/actions/rust-*",
-    "scripts/ci/gpui-*",
-    "scripts/ci/rustup.sh",
+LINUX_ONLY = (
+    "third_party/gpui/gpui_linux/*", "*/linux/*", "*_linux.rs", "crates/ardia-engine/src/linux.rs",
+    "crates/ardia-app/src/linux_update*.rs", "scripts/linux/*", "scripts/ci/gpui-linux-*", "scripts/ci/linux-*",
+    ".github/actions/tune-runner/*", "scripts/ci/tune-runner.sh", ".github/workflows/linux.yml",
 )
-WINDOWS_PLATFORM_CRATES = frozenset({"gpui_windows"})
-WINDOWS_SHARDS = 4
-WINDOWS_CODE = re.compile(
-    r'target_(?:os|family)\s*=\s*"windows"'
-    r'|\bcfg(?:_attr)?!?\([^;{}\]]*?\bwindows\b'
-    r'|CARGO_CFG_TARGET_(?:OS|FAMILY)\b[^\n]*"windows"'
+WINDOWS_ONLY = (
+    "third_party/gpui/gpui_windows/*", "*/windows/*", "*_windows.rs", "crates/ardia-engine/src/windows.rs",
+    "crates/ardia-app/src/shared_folders/windows.rs", "scripts/windows/*", "scripts/release/windows-*",
+    ".github/workflows/windows.yml",
 )
-WINDOWS_CODE_FILES = ("*.rs", "*Cargo.toml")
 READ_ON_EVERY_PLATFORM = (
     "crates/ardia-engine/src/macos/bridge.mm",
     "crates/ardia-ui/tests/fixtures/WindowTreatmentView.swift",
     "engine/chromium/src/chrome/browser/ardia/*.mm",
     "engine/ardiacore/src/ardia/core/*.mm",
 )
+MAC_BUNDLE = (
+    "crates/ardia-app/*", "crates/ardia-ui/*", "crates/ardia-webkit/*", "crates/ardia-engine/*",
+    "third_party/gpui/gpui_macos/*", "third_party/gpui/gpui_apple/*", "scripts/build-gpui-macos*",
+    "scripts/ci/metal-toolchain.sh", "scripts/ci/xcode-cache-build.sh", "scripts/lib/releases.sh",
+    "scripts/release/gpui-*", "*/resources/*", "*/icons/*", "*.icns", "*.xcassets/*", "*.swift", "*.mm",
+)
+BACKENDS = {"linux": {"gpui_linux"}, "windows": {"gpui_windows"}, "macos": {"gpui_macos", "gpui_apple"}}
+ALL_OS = frozenset(BACKENDS)
+WINDOWS_SHARDS = 4
+CFG = re.compile(r'#(!?)\[cfg\(([^\]]+)\)\]|\bcfg(?:_attr)?!?\(|CARGO_CFG_TARGET_(?:OS|FAMILY)\b[^\n]*')
+CFG_TOKEN = re.compile(r'\w+|"(?:[^"\\]|\\.)*"|[(),=]')
+MODULE = re.compile(r"\bmod\s+(\w+)\s*([;{])")
+INCLUDED_SOURCE = re.compile(r'\binclude!\s*\(\s*"([^"]+\.rs)"\s*\)')
+INNER_CFG = re.compile(r"#!\[cfg\(([^\]]+)\)\]")
+OUTER_CFG = re.compile(r"#\[cfg\(([^\]]+)\)\]")
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
 
 def cargo_packages():
@@ -77,6 +76,16 @@ def mac_only(path):
     return matches(path, MAC_ONLY) and not matches(path, READ_ON_EVERY_PLATFORM)
 
 
+def platform_path(path):
+    if mac_only(path):
+        return "macos"
+    if matches(path, LINUX_ONLY):
+        return "linux"
+    if matches(path, WINDOWS_ONLY) and path != "crates/ardia-app/src/hidden_windows.rs":
+        return "windows"
+    return None
+
+
 def reverse_closure(packages, touched):
     scoped = set(touched)
     while True:
@@ -93,63 +102,499 @@ def reverse_closure(packages, touched):
         scoped |= dependents
 
 
-def windows_scope(windows_names, paths, full, windows_code):
-    if full or not paths or windows_code or any(matches(path, WINDOWS_PATHS) for path in paths):
-        return "all", windows_names
-    platform = [name for name in windows_names if name in WINDOWS_PLATFORM_CRATES]
-    return ("platform" if platform else "none"), platform
+def balanced_parens(text, open_pos):
+    depth = 0
+    in_str = False
+    escaped = False
+    for index in range(open_pos, len(text)):
+        ch = text[index]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return len(text) - 1
 
 
-def plan(packages, paths, full=False, windows_code=False):
-    touched = {package for package in packages if any(path.startswith(package + "/") for path in paths)}
-    if full or any(
-        matches(path, FULL) or not any(path.startswith(owner + "/") for owner in packages)
-        for path in paths
-    ):
-        selected = set(packages)
-    else:
-        selected = reverse_closure(packages, touched)
-    names = sorted(packages[path]["name"] for path in selected)
-    is_full = selected == set(packages)
-    desktop = full or not paths or not all(mac_only(path) for path in paths)
-    macos_attached = full or not paths or any(
-        matches(path, FULL) or path.startswith("third_party/gpui/") for path in paths
+def first_arg(expr):
+    depth = 0
+    in_str = False
+    escaped = False
+    for index, ch in enumerate(expr):
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return expr[:index]
+    return expr
+
+
+def parse_cfg(tokens, at=0):
+    name = tokens[at]
+    if at + 1 < len(tokens) and tokens[at + 1] == "=":
+        return ("=", name, tokens[at + 2].strip('"')), at + 3
+    if at + 1 < len(tokens) and tokens[at + 1] == "(":
+        children, at = [], at + 2
+        while tokens[at] != ")":
+            child, at = parse_cfg(tokens, at)
+            children.append(child)
+            if tokens[at] == ",":
+                at += 1
+        return (name, children), at + 1
+    return ("?", name), at + 1
+
+
+def eval_cfg(predicate, os_name):
+    kind = predicate[0]
+    if kind == "?":
+        if predicate[1] == "unix":
+            hit = os_name in ("linux", "macos")
+            return hit, not hit
+        if predicate[1] == "windows":
+            hit = os_name == "windows"
+            return hit, not hit
+        return True, True
+    if kind == "=":
+        key, value = predicate[1], predicate[2]
+        if key == "target_os":
+            hit = os_name == value
+            return hit, not hit
+        if key == "target_family":
+            hit = (os_name in ("linux", "macos")) if value == "unix" else (os_name == value)
+            return hit, not hit
+        return True, True
+    if kind == "not":
+        if len(predicate[1]) != 1:
+            return True, True
+        can_true, can_false = eval_cfg(predicate[1][0], os_name)
+        return can_false, can_true
+    if kind == "all":
+        results = [eval_cfg(child, os_name) for child in predicate[1]]
+        return all(r[0] for r in results), any(r[1] for r in results)
+    if kind == "any":
+        results = [eval_cfg(child, os_name) for child in predicate[1]]
+        return any(r[0] for r in results), all(r[1] for r in results)
+    return True, True
+
+
+def cfg_allowed_os(condition):
+    tokens = CFG_TOKEN.findall(condition)
+    if not tokens:
+        return ALL_OS
+    try:
+        predicate, at = parse_cfg(tokens)
+    except IndexError:
+        return ALL_OS
+    if at != len(tokens):
+        return ALL_OS
+    return frozenset(os_name for os_name in ALL_OS if eval_cfg(predicate, os_name)[0])
+
+
+def cfg_platforms(condition):
+    tokens = CFG_TOKEN.findall(condition)
+    if not tokens:
+        return set()
+    try:
+        predicate, at = parse_cfg(tokens)
+    except IndexError:
+        return set()
+    if at != len(tokens):
+        return set()
+    evaluated = {os_name: eval_cfg(predicate, os_name) for os_name in ALL_OS}
+    matching = {os_name for os_name, (can_true, _) in evaluated.items() if can_true}
+    if matching != ALL_OS:
+        return matching
+    return {os_name for os_name, (_, can_false) in evaluated.items() if not can_false}
+
+
+def changed_platforms(text, ranges, brace_end):
+    lines = [0, *(match.end() for match in re.finditer("\n", text)), len(text)]
+    edits = [(lines[start - 1], lines[start - 1 + count]) for start, count in ranges if count]
+    platforms = set()
+    for match in CFG.finditer(text):
+        start, end = match.span()
+        raw = match[0]
+        if match[2] is not None:
+            targets = cfg_platforms(match[2])
+        elif raw.startswith("CARGO_CFG_TARGET_"):
+            targets = {os_name for os_name in BACKENDS if re.search(rf"\b{os_name}\b", raw)}
+            if re.search(r"\bunix\b", raw):
+                targets.update(("linux", "macos"))
+            if not targets:
+                targets = set(ALL_OS)
+        else:
+            close = balanced_parens(text, end - 1)
+            end = close + 1
+            inner = text[match.end():close]
+            expr = first_arg(inner) if raw.startswith("cfg_attr") else inner
+            targets = cfg_platforms(expr)
+        if not targets:
+            continue
+        if match[1] == "!":
+            end = len(text)
+        elif match[2] is not None or raw.startswith("cfg!"):
+            body = re.search(r"[;{}]", text[end:])
+            if body:
+                pos = end + body.start()
+                end = brace_end(text, pos) if text[pos] == "{" else pos + 1
+        elif text[text.rfind("\n", 0, start) + 1:start].startswith("[target."):
+            next_table = re.search(r"^\[", text[end:], re.MULTILINE)
+            end = end + next_table.start() if next_table else len(text)
+        if any(left < end and right > start for left, right in edits):
+            platforms.update(targets)
+        if raw.startswith("cfg!") and not re.search(r"\belse\s+if\s+$", text[max(0, start - 32):start]):
+            remaining = set(ALL_OS) - targets
+            cursor = end
+            while remaining:
+                else_if_cfg = re.match(r"\s*else\s+if\s+cfg!\(", text[cursor:])
+                if else_if_cfg:
+                    cond_close = balanced_parens(text, cursor + else_if_cfg.end() - 1)
+                    branch_targets = cfg_platforms(text[cursor + else_if_cfg.end():cond_close]) & remaining
+                    branch_open = re.search(r"\{", text[cond_close + 1:])
+                    if not branch_open:
+                        break
+                    branch_end = brace_end(text, cond_close + 1 + branch_open.start())
+                    if any(left < branch_end and right > cursor for left, right in edits):
+                        platforms.update(branch_targets or remaining)
+                    remaining -= branch_targets
+                    cursor = branch_end
+                    continue
+                else_if = re.match(r"\s*else\s+if\b", text[cursor:])
+                if else_if:
+                    branch_open = re.search(r"\{", text[cursor + else_if.end():])
+                    if not branch_open:
+                        break
+                    branch_end = brace_end(text, cursor + else_if.end() + branch_open.start())
+                    if any(left < branch_end and right > cursor for left, right in edits):
+                        platforms.update(remaining)
+                    cursor = branch_end
+                    continue
+                else_block = re.match(r"\s*else\s*\{", text[cursor:])
+                if else_block:
+                    branch_end = brace_end(text, cursor + else_block.end() - 1)
+                    if any(left < branch_end and right > cursor for left, right in edits):
+                        platforms.update(remaining)
+                break
+    return platforms
+
+
+def attributes_before(text, offset):
+    start = text.rfind("\n", 0, offset) + 1
+    lines = [text[start:offset]]
+    unclosed = 0
+    while start > 0:
+        previous = text.rfind("\n", 0, start - 1) + 1
+        line = text[previous:start - 1].strip()
+        if not unclosed and not (line.startswith("#[") or line.endswith("]")):
+            break
+        unclosed += line.count("]") - line.count("[")
+        lines.insert(0, line)
+        start = previous
+    return "\n".join(lines)
+
+
+def attr_allowed_os(attributes):
+    allowed = ALL_OS
+    for condition in OUTER_CFG.findall(attributes):
+        allowed = allowed & cfg_allowed_os(condition)
+    return allowed
+
+
+def file_inner_allowed_os(text):
+    allowed = ALL_OS
+    for condition in INNER_CFG.findall(text):
+        allowed = allowed & cfg_allowed_os(condition)
+    return allowed
+
+
+def git_read_files(revision, paths):
+    if not paths:
+        return {}
+    query = "".join(f"{revision}:{path}\n" for path in paths).encode()
+    raw = subprocess.check_output(["git", "cat-file", "--batch"], input=query, cwd=ROOT)
+    contents = {}
+    pos = 0
+    for path in paths:
+        newline = raw.index(b"\n", pos)
+        header = raw[pos:newline].decode("utf-8", "replace")
+        pos = newline + 1
+        if header.endswith(" missing"):
+            continue
+        size = int(header.rsplit(" ", 1)[1])
+        contents[path] = raw[pos:pos + size].decode("utf-8", "replace")
+        pos += size + 1
+    return contents
+
+
+def crate_dir_for(path, tree_files):
+    parts = path.split("/")
+    for depth in range(len(parts) - 1, 0, -1):
+        prefix = "/".join(parts[:depth])
+        if f"{prefix}/Cargo.toml" in tree_files:
+            return prefix
+    if "src" in parts:
+        return "/".join(parts[:parts.index("src")])
+    return "/".join(parts[:-1])
+
+
+def module_allowed_os(revision, crate_dir, tree_files, brace_end):
+    prefix = f"{crate_dir}/" if crate_dir else ""
+    rs_files = sorted(path for path in tree_files if path.startswith(prefix) and path.endswith(".rs"))
+    if not rs_files:
+        return {}
+    manifest_path = f"{prefix}Cargo.toml"
+    to_read = list(rs_files)
+    if manifest_path in tree_files:
+        to_read.append(manifest_path)
+    contents = git_read_files(revision, to_read)
+    rs_set = set(rs_files)
+    roots = set()
+    if manifest_path in contents:
+        for rel in re.findall(r'^path\s*=\s*"([^"]+\.rs)"', contents[manifest_path], re.MULTILINE):
+            candidate = os.path.normpath(f"{prefix}{rel}").replace("\\", "/")
+            if candidate in rs_set:
+                roots.add(candidate)
+    for default in ("build.rs", "src/lib.rs", "src/main.rs"):
+        candidate = f"{prefix}{default}"
+        if candidate in rs_set:
+            roots.add(candidate)
+    for path in rs_files:
+        rel = path[len(prefix):]
+        rel_parts = rel.split("/")
+        if rel_parts[0] in ("tests", "benches", "examples") and (len(rel_parts) == 2 or (len(rel_parts) == 3 and rel_parts[2] == "main.rs")):
+            roots.add(path)
+        elif len(rel_parts) == 3 and rel_parts[:2] == ["src", "bin"]:
+            roots.add(path)
+        elif len(rel_parts) == 4 and rel_parts[:2] == ["src", "bin"] and rel_parts[3] == "main.rs":
+            roots.add(path)
+    if not roots:
+        roots = set(rs_files)
+    reached = {}
+
+    def walk(path, allowed, folder):
+        if path not in contents or not allowed:
+            return
+        text = contents[path]
+        effective = allowed & file_inner_allowed_os(text)
+        if not effective:
+            return
+        previous = reached.get(path, frozenset())
+        combined = previous | effective
+        if combined == previous:
+            return
+        reached[path] = combined
+        modules = [(found, attributes_before(text, found.start())) for found in MODULE.finditer(text)]
+        inline = [
+            (found.end() - 1, brace_end(text, found.end() - 1), found.group(1), attr_allowed_os(attributes))
+            for found, attributes in modules if found.group(2) == "{"
+        ]
+        for found, attributes in modules:
+            if found.group(2) != ";":
+                continue
+            name = found.group(1)
+            enclosing = sorted((m for m in inline if m[0] < found.start() < m[1]), key=lambda m: m[0])
+            scope = "/".join(part for part in [folder, *(m[2] for m in enclosing)] if part)
+            child_allowed = effective & attr_allowed_os(attributes)
+            for m in enclosing:
+                child_allowed = child_allowed & m[3]
+            named = re.search(r'#\[path\s*=\s*"([^"]+)"\]', attributes)
+            parent_dir = os.path.dirname(path)
+            base = scope if enclosing else parent_dir
+            if named:
+                candidates = [os.path.normpath(f"{base}/{named.group(1)}" if base else named.group(1)).replace("\\", "/")]
+            else:
+                candidates = [
+                    f"{scope}/{name}.rs" if scope else f"{name}.rs",
+                    f"{scope}/{name}/mod.rs" if scope else f"{name}/mod.rs",
+                ]
+            for child in candidates:
+                if child in contents:
+                    next_folder = os.path.dirname(child) if named or child.endswith("/mod.rs") else child[:-3]
+                    walk(child, child_allowed, next_folder)
+        for found in INCLUDED_SOURCE.finditer(text):
+            parent_dir = os.path.dirname(path)
+            inc = os.path.normpath(f"{parent_dir}/{found.group(1)}" if parent_dir else found.group(1)).replace("\\", "/")
+            if inc in contents:
+                walk(inc, effective & attr_allowed_os(attributes_before(text, found.start())), folder)
+
+    for start in sorted(roots):
+        walk(start, ALL_OS, os.path.dirname(start))
+    return reached
+
+
+def code_changes(base, paths):
+    brace_end = runpy.run_path(str(Path(__file__).with_name("gpui-tests.py")))["brace_end"]
+    changes = {}
+    trees = {}
+    gates = {}
+
+    def tree_for(revision):
+        if revision not in trees:
+            listed = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "-z", revision], cwd=ROOT)
+            trees[revision] = {os.fsdecode(p) for p in listed.split(b"\0") if p}
+        return trees[revision]
+
+    def file_gate(revision, path):
+        if not path.endswith(".rs"):
+            return set()
+        tree_files = tree_for(revision)
+        if path not in tree_files:
+            return set()
+        crate_dir = crate_dir_for(path, tree_files)
+        key = (revision, crate_dir)
+        if key not in gates:
+            gates[key] = module_allowed_os(revision, crate_dir, tree_files, brace_end)
+        allowed = gates[key].get(path)
+        return set(allowed) if allowed and allowed != ALL_OS else set()
+
+    for path in paths:
+        if platform_path(path) or not matches(path, ("*.rs", "*Cargo.toml")):
+            continue
+        diff = subprocess.check_output(
+            ["git", "diff", "--no-renames", "--no-color", "-U0", base, "HEAD", "--", path], cwd=ROOT,
+        )
+        hunks = HUNK.findall(diff.decode("utf-8", "replace"))
+        platforms = set()
+        for side, revision in ((0, base), (2, "HEAD")):
+            ranges = [(int(h[side]), int(h[side + 1] or 1)) for h in hunks if h[side + 1] != "0"]
+            if ranges:
+                text = subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT).decode("utf-8", "replace")
+                platforms |= changed_platforms(text, ranges, brace_end)
+                platforms |= file_gate(revision, path)
+                if (path == "build.rs" or path.endswith("/build.rs")) and re.search(r"\bCARGO_CFG_TARGET_(?:OS|FAMILY)\b", text):
+                    named = {os_name for os_name in BACKENDS if re.search(rf"\b{os_name}\b", text)}
+                    if re.search(r"\bunix\b", text):
+                        named.update(("linux", "macos"))
+                    platforms |= named or set(ALL_OS)
+        if platforms:
+            changes[path] = platforms
+    return changes
+
+
+def input_roots(packages, path, platform):
+    owners = {pkg for pkg in packages if path.startswith(pkg + "/")}
+    if owners:
+        return owners
+    if platform:
+        return {pkg for pkg in packages if packages[pkg]["name"] in BACKENDS[platform] | {"ardia-app"}}
+    if path.startswith("packages/core-rs/crates/"):
+        return {"/".join(path.split("/")[:4])}
+    if path.startswith("packages/core/src/"):
+        return {"crates/ardia-state"}
+    if path.startswith("engine/"):
+        return {"crates/ardia-engine"}
+    if path.startswith(("apps/browser/", "extras/plugins/")):
+        return {"crates/ardia-app"}
+    if path.startswith("third_party/"):
+        return set(packages)
+    return set()
+
+
+def plan(packages, paths, full=False, changes=None):
+    changes = changes or {}
+    only = {path: platform_path(path) for path in paths}
+    roots = {path: input_roots(packages, path, only[path]) for path in paths}
+    shared = [path for path in paths if not only[path]]
+    workspace = full or any(matches(path, WORKSPACE) for path in shared)
+    native = set(only.values()) | set().union(*changes.values())
+    gpui = any(path.startswith(("third_party/gpui/gpui/", "third_party/gpui/gpui_platform/")) for path in shared)
+    linux = full or bool(shared) or "linux" in native
+    desktop_harness = any(path in ("crates/ardia-app/tests/refusal_dialog_attached.rs", "crates/ardia-app-host/tests/fake_engine.rs") for path in shared)
+    linux_os = workspace or gpui or desktop_harness or "linux" in native
+    macos = workspace or gpui or "macos" in native or any(
+        path.startswith(("crates/ardia-ui/", "crates/ardia-engine/", "crates/ardia-webkit/")) for path in shared
     )
-    platforms = {
-        "linux": {"gpui_windows", "gpui_macos", "gpui_apple"},
-        "windows": {"gpui_linux", "gpui_macos", "gpui_apple"},
-        "macos": {"gpui_linux", "gpui_windows"},
-    }
-    windows_tests, windows_test_crates = windows_scope(
-        [name for name in names if name not in platforms["windows"]], paths, full, windows_code,
-    )
+    bundle = full or any(only[path] in (None, "macos") and matches(path, MAC_BUNDLE) for path in paths)
+    windows = workspace or gpui or desktop_harness or "windows" in native
+
+    def affected(inputs):
+        touched = set().union(*(roots[path] for path in inputs))
+        if workspace or not touched:
+            return set(packages)
+        return reverse_closure(packages, touched) & packages.keys() or set(packages)
+
+    def names_for(platform, scope):
+        excluded = set().union(*BACKENDS.values()) - BACKENDS[platform]
+        return {packages[p]["name"] for p in scope} - excluded
+
+    selected = affected(paths)
+    linux_scope = affected(path for path in paths if only[path] != "windows") if linux else set()
+    macos_scope = affected(path for path in paths if only[path] in (None, "macos")) if macos else set()
+    windows_scope = affected(
+        path for path in paths if only[path] == "windows" or "windows" in changes.get(path, ()) or gpui or desktop_harness
+    ) if windows else set()
+    linux_names = names_for("linux", linux_scope)
+    windows_names = names_for("windows", windows_scope)
+    if windows:
+        windows_names.update(pkg["name"] for pkg in packages.values() if pkg["name"] == "gpui_windows")
     return {
-        **{f"{platform}_crates_csv": ",".join(name for name in names if name not in excluded)
-           for platform, excluded in platforms.items()},
-        "windows_tests": windows_tests,
-        "windows_test_crates_csv": ",".join(windows_test_crates),
-        "windows_shards": list(range(1, WINDOWS_SHARDS + 1)) if windows_tests == "all" else [1],
-        "crates": names,
-        "crates_csv": ",".join(packages[path]["name"] for path in sorted(selected) if path.startswith("crates/")),
-        "full": is_full,
-        "desktop": desktop,
-        "macos_visual": "ardia-ui" in names,
-        "macos_attached": macos_attached,
+        "linux_crates_csv": ",".join(sorted(linux_names)),
+        "macos_crates_csv": ",".join(sorted(names_for("macos", macos_scope))),
+        "windows_test_crates_csv": ",".join(sorted(windows_names)),
+        "windows_lint_crates_csv": ",".join(sorted(name for name in windows_names if not name.startswith("gpui"))) or "none",
+        "windows_tests": "all" if full or "windows" in native else "focused" if windows else "none",
+        "windows_shards": list(range(1, WINDOWS_SHARDS + 1)) if full else [1],
+        "crates": sorted(packages[p]["name"] for p in selected),
+        "crates_csv": ",".join(sorted(name for name in linux_names if not name.startswith("gpui"))) or "none",
+        "full": workspace,
+        "run_linux_portable": linux,
+        "run_linux_os": linux_os,
+        "run_macos": macos,
+        "run_macos_bundle": bundle,
+        "run_windows_lint": windows,
+        "run_windows_tests": windows,
+        "macos_all_tests": full or not linux,
+        "macos_visual": full or any(path.startswith("crates/ardia-ui/") and only[path] in (None, "macos") for path in paths),
+        "macos_attached": workspace or gpui or any(path.startswith("third_party/gpui/") and only[path] == "macos" for path in paths),
     }
 
 
-def file_at(revision, path):
-    shown = subprocess.run(["git", "show", f"{revision}:{path}"], cwd=ROOT, capture_output=True)
-    return shown.stdout.decode("utf-8", "replace") if shown.returncode == 0 else ""
-
-
-def changes_windows_code(base, paths, read=file_at):
-    return any(
-        WINDOWS_CODE.search(read(revision, path))
-        for path in paths
-        if matches(path, WINDOWS_CODE_FILES)
-        for revision in (base, "HEAD")
+def package_depth(platform, paths):
+    release = (
+        "engine/*", f"scripts/{platform}/*", f".github/workflows/{platform}.yml",
+        *((".github/actions/linux-setup/*", ".github/actions/linux-update-verify/*") if platform == "linux"
+          else ("scripts/verify-packaged-features.mjs", "scripts/release/windows-*")),
     )
+    build = (
+        ".github/actions/ubo/*", ".github/actions/rust-*", "crates/ardia-engine/*", "crates/ardia-app-host/*",
+        "packages/core-rs/Cargo.toml", "packages/core-rs/Cargo.lock", "packages/core-rs/rust-toolchain.toml",
+        "packages/core-rs/crates/ardia-update-verify/*", "packages/core-rs/crates/ardia-update-core/*",
+        "packages/core-rs/crates/ardia-crypto/*", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+        "version.env", "apps/browser/official-plugins.json", "scripts/lib/instance.mjs", "scripts/ci/rustup.sh",
+        "scripts/ci/gpui-plan.py", f"crates/*/{platform}_*",
+    )
+    if platform == "linux":
+        build += (
+            "packages/ardiacore/*", "apps/cli/install.sh", "scripts/release/official-plugins.py",
+            "scripts/verify-packaged-features*", "scripts/ci/free-disk.sh",
+        )
+    else:
+        build += ("crates/ardia-app/src/control_ops/windows.rs",)
+    relevant = [path for path in paths if platform_path(path) in (None, platform)]
+    full = any(matches(path, release) for path in relevant)
+    return {"full": full, "build": full or any(platform_path(path) == platform or matches(path, build) for path in relevant)}
 
 
 def main():
@@ -157,17 +602,18 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--base")
     group.add_argument("--full", action="store_true")
-    parser.add_argument("--all-windows-tests", action="store_true")
+    parser.add_argument("--package", choices=("linux", "windows"))
     args = parser.parse_args()
     paths = []
-    windows_code = False
     if args.base:
         changed = subprocess.check_output(
             ["git", "diff", "--name-only", "--no-renames", "-z", args.base, "HEAD"], cwd=ROOT,
         )
         paths = [os.fsdecode(path) for path in changed.split(b"\0") if path]
-        windows_code = args.all_windows_tests or changes_windows_code(args.base, paths)
-    data = plan(cargo_packages(), paths, args.full, windows_code)
+    if args.package:
+        print(json.dumps(package_depth(args.package, paths)))
+        return
+    data = plan(cargo_packages(), paths, args.full, code_changes(args.base, paths) if args.base else {})
     print(json.dumps(data, indent=2))
     if output := os.environ.get("GITHUB_OUTPUT"):
         with open(output, "a") as stream:
