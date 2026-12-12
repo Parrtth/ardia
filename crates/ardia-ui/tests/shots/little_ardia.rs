@@ -1,6 +1,6 @@
 use super::*;
 
-fn little_shot(url: &str) -> Shot {
+pub(super) fn little_shot(url: &str) -> Shot {
     let mut cx = headless();
     let host = MockUiHost::fresh();
     let window = host
