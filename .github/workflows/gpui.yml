@@ -506,26 +506,20 @@ jobs:
           save: ${{ steps.env.outputs.save }}
           main_scope: ${{ steps.env.outputs.main_scope }}
 
-  windows:
-    name: GPUI Windows (x64) shard ${{ matrix.shard }}
+  windows-build:
+    name: GPUI Windows (x64) build
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' && needs.plan.outputs.windows_tests != 'none' }}
     runs-on: windows-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.windows_shards) }}
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_TEST_OPT_LEVEL: "0"
-      GPUI_TEST_PROFILE: --config profile.test.package.gpui.opt-level=1 --config profile.test.package.ardia-ui.opt-level=1
       GPUI_CRATES: ${{ needs.plan.outputs.windows_test_crates_csv }}
       HARNESSES: ${{ needs.plan.outputs.windows_tests }}
-      WINDOWS_CHECKS: ${{ (matrix.shard == 2 || strategy.job-total == 1) && contains(format(',{0},', needs.plan.outputs.windows_test_crates_csv), ',gpui_windows,') }}
     defaults:
       run:
         shell: bash
@@ -541,12 +535,67 @@ jobs:
           cache_prefix: gpui-windows-v3
           lock_hash: ${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           use_lld: "true"
+      - name: Build the tests once, pack them and run the doctests
+        run: python -I scripts/ci/gpui-tests.py windows-build "$RUNNER_TEMP/gpui-windows-tests" --crates "$GPUI_CRATES" --harnesses "$HARNESSES"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gpui-windows-tests
+          path: ${{ runner.temp }}/gpui-windows-tests
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
+      - uses: ./.github/actions/rust-cache-save
+        with:
+          key_prefix: ${{ steps.env.outputs.key_prefix }}
+          lock: ${{ steps.env.outputs.lock }}
+          save: ${{ steps.env.outputs.save }}
+          main_scope: ${{ steps.env.outputs.main_scope }}
+
+  windows:
+    name: GPUI Windows (x64) shard ${{ matrix.shard }}
+    needs: [plan, windows-build]
+    if: ${{ !cancelled() && needs.windows-build.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.windows_shards) }}
+    env:
+      GPUI_CRATES: ${{ needs.plan.outputs.windows_test_crates_csv }}
+      HARNESSES: ${{ needs.plan.outputs.windows_tests }}
+      WINDOWS_CHECKS: ${{ (matrix.shard == 2 || strategy.job-total == 1) && contains(format(',{0},', needs.plan.outputs.windows_test_crates_csv), ',gpui_windows,') }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Exclude the workspace from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP) -ErrorAction Stop
+          } catch {
+            Write-Host "Defender exclusions unavailable: $($_.Exception.Message)"
+          }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: gpui-windows-tests
+          path: ${{ runner.temp }}/gpui-windows-tests
       - name: Tests and harnesses
         env:
           GPUI_ATTACHED_CAPTURE_DIR: ${{ runner.temp }}/gpui-attached-captures
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           REPORT: ${{ runner.temp }}/windows-${{ matrix.shard }}.json
-        run: python -I scripts/ci/gpui-tests.py windows "$REPORT" --crates "$GPUI_CRATES" --harnesses "$HARNESSES" --shard "$SHARD"
+        run: |
+          args=(windows "$REPORT" --crates "$GPUI_CRATES" --harnesses "$HARNESSES" --shard "$SHARD" --archive "$RUNNER_TEMP/gpui-windows-tests")
+          [ "$WINDOWS_CHECKS" = true ] && args+=(--gpui-windows-checks)
+          python -I scripts/ci/gpui-tests.py "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: gpui-windows-report-${{ matrix.shard }}
@@ -554,42 +603,6 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
-      - name: Windows window icon
-        if: env.WINDOWS_CHECKS == 'true'
-        run: |
-          read -ra profile <<<"$GPUI_TEST_PROFILE"
-          cargo test --locked "${profile[@]}" -p gpui_windows --lib window_icon:: 2>&1 | tee "$RUNNER_TEMP/window-icon.log"
-          grep -q "test result: ok. 7 passed" "$RUNNER_TEMP/window-icon.log"
-      - name: Windows foreign window shade
-        if: env.WINDOWS_CHECKS == 'true'
-        run: |
-          read -ra profile <<<"$GPUI_TEST_PROFILE"
-          cargo test --locked "${profile[@]}" -p gpui_windows --lib foreign_window_shade:: -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/foreign-window-shade.log"
-          grep -q "test result: ok. 11 passed" "$RUNNER_TEMP/foreign-window-shade.log"
-      - name: Windows window frame
-        if: env.WINDOWS_CHECKS == 'true'
-        run: |
-          read -ra profile <<<"$GPUI_TEST_PROFILE"
-          cargo test --locked "${profile[@]}" -p gpui_windows --lib window_frame:: -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/window-frame.log"
-          grep -q "test result: ok. 7 passed" "$RUNNER_TEMP/window-frame.log"
-      - name: Windows taskbar icon
-        if: env.WINDOWS_CHECKS == 'true'
-        run: |
-          read -ra profile <<<"$GPUI_TEST_PROFILE"
-          cargo test --locked "${profile[@]}" -p gpui_windows --lib taskbar_icon:: -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/taskbar-icon.log"
-          grep -q "test result: ok. 7 passed" "$RUNNER_TEMP/taskbar-icon.log"
-      - name: Windows file dialogs
-        if: env.WINDOWS_CHECKS == 'true'
-        run: |
-          read -ra profile <<<"$GPUI_TEST_PROFILE"
-          cargo test --locked "${profile[@]}" -p gpui_windows --lib dialog::tests:: -- --include-ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/file-dialogs.log"
-          grep -q "test result: ok. 13 passed" "$RUNNER_TEMP/file-dialogs.log"
-      - name: Windows shadow knockout
-        if: env.WINDOWS_CHECKS == 'true'
-        run: |
-          read -ra profile <<<"$GPUI_TEST_PROFILE"
-          cargo test --locked "${profile[@]}" -p gpui_windows --lib fast::layers::tests::a_knocked_out_shadow 2>&1 | tee "$RUNNER_TEMP/shadow-knockout.log"
-          grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/shadow-knockout.log"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -597,22 +610,17 @@ jobs:
           path: ${{ runner.temp }}/gpui-attached-captures
           if-no-files-found: ignore
           retention-days: 14
-      - uses: ./.github/actions/rust-cache-save
-        with:
-          key_prefix: ${{ steps.env.outputs.key_prefix }}
-          lock: ${{ steps.env.outputs.lock }}
-          save: ${{ steps.env.outputs.save == 'true' && matrix.shard == 1 }}
-          main_scope: ${{ steps.env.outputs.main_scope }}
 
   windows-shards:
     name: GPUI Windows shards
-    needs: [plan, windows]
+    needs: [plan, windows-build, windows]
     if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every shard succeeded
         env:
+          BUILD_RESULT: ${{ needs.windows-build.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           WINDOWS_TESTS: ${{ needs.plan.outputs.windows_tests }}
         run: |
@@ -620,6 +628,7 @@ jobs:
             echo "::notice::This pull request changes no Windows code and no crate with Windows-only tests, so no Windows test shard ran; GPUI lint (Windows) still runs Clippy there, Linux runs the portable tests, and main or the full-ci label runs the full Windows suite"
             exit 0
           fi
+          [ "$BUILD_RESULT" = success ] || { echo "::error::GPUI Windows (x64) build ended $BUILD_RESULT"; exit 1; }
           [ "$WINDOWS_RESULT" = success ] || { echo "::error::GPUI Windows shards ended $WINDOWS_RESULT"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: needs.plan.outputs.windows_tests != 'none'

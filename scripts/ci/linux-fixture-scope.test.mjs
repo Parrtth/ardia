@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -91,4 +91,71 @@ test("linux-fixtures.sh --only never runs more modules at once than --jobs allow
   assert.match(serial.stdout, /the 3 Linux engine fixture modules this change reaches passed/);
   const together = run("--jobs", "3", "--only", alone);
   assert.equal(together.status, 1, "the probe modules do collide when three run at once, so the serial pass above proves the limit");
+});
+
+function fullRunner(t) {
+  const root = mkdtempSync(join(tmpdir(), "linux-fixtures-full-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "scripts/engine"), { recursive: true });
+  copyFileSync(join(REPO, "scripts/engine/linux-fixtures.sh"), join(root, "scripts/engine/linux-fixtures.sh"));
+  const put = (path, text) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  };
+  const probe = (name, seconds) => `import os, time, unittest\nclass T(unittest.TestCase):\n    def test_probe(self):\n        with open(os.environ["FIXTURE_PROBE"], "a") as log:\n            log.write(f"start ${name} {time.time()}\\n")\n        time.sleep(${seconds})\n        with open(os.environ["FIXTURE_PROBE"], "a") as log:\n            log.write(f"end ${name} {time.time()}\\n")\n`;
+  put("engine/chromium/src/chrome/browser/ardia/tests/test_chromium.py", probe("chromium", 1.5));
+  put("engine/ardiacore-linux/tests/test_module.py", probe("module", 0.3));
+  put("engine/ardiacore-linux/tests/test_broken.py", "import os, unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        self.assertNotEqual(os.environ.get('FIXTURE_BREAK'), '1')\n");
+  put("engine/ardiacore-linux/tests/test_vanish.py", "import os, signal, subprocess, unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        if os.environ.get('FIXTURE_VANISH') == '1':\n            wrapper = int(subprocess.check_output(['ps', '-o', 'ppid=', '-p', str(os.getppid())]).strip())\n            os.kill(wrapper, signal.SIGKILL)\n");
+  put("engine/patches/build/tests/test_ok.py", "import unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        pass\n");
+  put("engine/ardiacore-desktop/tests/test_ok.py", "import unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        pass\n");
+  put("engine/ardiacore-linux/tests/bootstrap.test.mjs", "import test from 'node:test';\ntest('ok', () => {});\n");
+  let runs = 0;
+  return (jobs, env = {}) => {
+    const probe = join(root, `probe-${(runs += 1)}.log`);
+    const run = spawnSync("bash", [join(root, "scripts/engine/linux-fixtures.sh"), "--jobs", String(jobs), "--logs", join(root, `logs-${runs}`)], {
+      encoding: "utf8",
+      env: { ...process.env, FIXTURE_PROBE: probe, ...env },
+    });
+    const times = {};
+    for (const line of (run.status === null ? "" : readFileSync(probe, "utf8")).trim().split("\n").filter(Boolean)) {
+      const [edge, name, at] = line.split(" ");
+      times[`${name}.${edge}`] = Number(at);
+    }
+    return { ...run, times };
+  };
+}
+
+test("linux-fixtures.sh runs the Chromium suite and the ardiacore-linux modules in one --jobs pool: serial at 1, overlapping at 2", (t) => {
+  const run = fullRunner(t);
+  const serial = run(1);
+  assert.equal(serial.status, 0, serial.stdout + serial.stderr);
+  assert.ok(serial.times["module.start"] >= serial.times["chromium.end"], `--jobs 1 starts no module while the Chromium suite runs: ${JSON.stringify(serial.times)}`);
+  const together = run(2);
+  assert.equal(together.status, 0, together.stdout + together.stderr);
+  assert.ok(together.times["module.start"] < together.times["chromium.end"], `--jobs 2 runs a module beside the Chromium suite: ${JSON.stringify(together.times)}`);
+  for (const name of ["chromium-ardia-tests", "patches-build-tests", "ardiacore-desktop-tests", "ardiacore-linux-bootstrap"]) {
+    assert.match(together.stdout, new RegExp(`^ok    \\d+s  ${name}$`, "m"));
+  }
+  assert.match(together.stdout, /^ok    \d+s  ardiacore-linux-tests \(3 modules, shard 1 of 1\)$/m);
+  assert.match(together.stdout, /^ {8}\d+s  test_module$/m);
+  assert.match(together.stdout, /^all Linux engine fixtures passed \(shard 1 of 1\)$/m);
+});
+
+test("linux-fixtures.sh fails a full run on any failed module or suite and names it", (t) => {
+  const run = fullRunner(t);
+  const broken = run(2, { FIXTURE_BREAK: "1" });
+  assert.equal(broken.status, 1, broken.stdout + broken.stderr);
+  assert.match(broken.stdout, /^FAIL  ardiacore-linux-tests test_broken \(.*ardiacore-linux-test_broken\.log\)$/m);
+  assert.match(broken.stdout, /^failed: ardiacore-linux-test_broken$/m);
+  assert.doesNotMatch(broken.stdout, /all Linux engine fixtures passed/);
+});
+
+test("linux-fixtures.sh fails a full run when a task's runner dies before it reports, instead of passing what never ran", (t) => {
+  const run = fullRunner(t);
+  const vanished = run(1, { FIXTURE_VANISH: "1" });
+  assert.equal(vanished.status, 1, vanished.stdout + vanished.stderr);
+  assert.match(vanished.stdout, /^FAIL  ardiacore-linux-test_vanish reported no result, so it never ran or its runner died /m);
+  assert.match(vanished.stdout, /^failed: .*ardiacore-linux-test_vanish/m);
+  assert.doesNotMatch(vanished.stdout, /all Linux engine fixtures passed/);
 });

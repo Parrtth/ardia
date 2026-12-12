@@ -85,6 +85,16 @@ LIBTEST_OUTCOME = re.compile(r"^test (\S+)(?: - [a-z ]+)? \.\.\. (ok|FAILED|igno
 UTF8_OUTPUT = {"encoding": "utf-8", "errors": "replace"}
 LIBTEST_LIST_SUMMARY = re.compile(r"^(\d+) tests?, \d+ benchmarks?$", re.MULTILINE)
 MACOS_ATTACHED_HARNESSES = frozenset({("gpui_platform", "attached_macos")})
+WINDOWS_TESTS_MANIFEST = "manifest.json"
+WINDOWS_TESTS_ARCHIVE = "tests.tar.zst"
+GPUI_WINDOWS_CHECKS = (
+    ("window icon", "window_icon::", (), 7),
+    ("foreign window shade", "foreign_window_shade::", ("--test-threads=1",), 11),
+    ("window frame", "window_frame::", ("--test-threads=1",), 7),
+    ("taskbar icon", "taskbar_icon::", ("--test-threads=1",), 7),
+    ("file dialogs", "dialog::tests::", ("--include-ignored", "--test-threads=1"), 13),
+    ("shadow knockout", "fast::layers::tests::a_knocked_out_shadow", (), 1),
+)
 
 
 def expected_macos_harnesses(packages, *, run_visual=False, run_attached=False, root=REPO):
@@ -157,7 +167,11 @@ def cargo_profile_flags():
     return []
 
 
-def build_all_tests(flags, expected_harnesses=(), *, require_translate_shim=False):
+def is_local_package(package_id):
+    return package_id.startswith("path+file:")
+
+
+def build_all_tests(flags, expected_harnesses=(), *, require_translate_shim=False, runtime=None):
     command = [
         "cargo", "test", "--locked", "--no-run",
         *cargo_profile_flags(),
@@ -176,6 +190,14 @@ def build_all_tests(flags, expected_harnesses=(), *, require_translate_shim=Fals
         except ValueError:
             continue
         reason = message.get("reason")
+        if runtime is not None and is_local_package(message.get("package_id", "")):
+            if reason == "build-script-executed" and message.get("out_dir"):
+                runtime.add(Path(message["out_dir"]))
+            elif reason == "compiler-artifact":
+                if "proc-macro" not in (message.get("target") or {}).get("kind", ()):
+                    runtime.update(Path(name) for name in message.get("filenames", ()) if name.lower().endswith(".dll"))
+                if message.get("executable"):
+                    runtime.add(Path(message["executable"]))
         if reason == "build-script-executed":
             package_id = message.get("package_id", "").replace("\\", "/")
             if "/ardia-app#" in package_id or "#ardia-app@" in package_id:
@@ -857,12 +879,152 @@ def parse_shard(text):
     return int(index), int(count)
 
 
-def run_windows(packages, output, *, run_harnesses=False, shard=(1, 1)):
+def windows_harnesses(run_harnesses):
+    if not run_harnesses:
+        return []
+    return list(WINDOWS_PLATFORM_HARNESSES if run_harnesses == "platform" else WINDOWS_HARNESSES)
+
+
+def repo_relative(path, root=REPO):
+    try:
+        return Path(path).resolve().relative_to(root).as_posix()
+    except ValueError:
+        raise ValueError(f"{path} is outside {root}, so a test shard can't unpack it") from None
+
+
+def runtime_files(paths):
+    files = set()
+    for path in paths:
+        if path.is_dir():
+            files.update(child for child in path.rglob("*") if child.is_file())
+        elif path.is_file():
+            files.add(path)
+        else:
+            raise ValueError(f"the test build reported {path}, which doesn't exist")
+    return sorted(files)
+
+
+def zstd_program():
+    program = shutil.which("zstd")
+    if not program:
+        raise ValueError("zstd is not on PATH, so the Windows test archive can't be packed or unpacked")
+    return program
+
+
+def pipe(producer, consumer, *, cwd):
+    upstream = subprocess.Popen(producer, cwd=cwd, stdout=subprocess.PIPE)
+    try:
+        downstream = subprocess.run(consumer, cwd=cwd, stdin=upstream.stdout, timeout=COMMAND_TIMEOUT)
+    finally:
+        upstream.stdout.close()
+        upstream.wait(timeout=COMMAND_TIMEOUT)
+    if upstream.returncode or downstream.returncode:
+        raise ValueError(
+            f"{producer[0]} exited {upstream.returncode} and {Path(consumer[0]).name} exited {downstream.returncode}"
+        )
+
+
+def pack_windows_tests(files, archive, root=REPO):
+    with tempfile.TemporaryDirectory(prefix="gpui-windows-pack-") as tmp:
+        listing = Path(tmp) / "files.txt"
+        listing.write_text("".join(f"{repo_relative(path, root)}\n" for path in files), encoding="utf-8")
+        pipe(
+            ["tar", "-cf", "-", "-T", str(listing)],
+            [zstd_program(), "-T0", "-3", "-q", "-f", "-o", str(archive)],
+            cwd=root,
+        )
+    return f"==> packed {len(files)} files into {archive.name}, {archive.stat().st_size / 2**20:.0f} MiB\n"
+
+
+def unpack_windows_tests(archive, root=REPO):
+    pipe([zstd_program(), "-d", "-q", "-c", str(archive)], ["tar", "-xf", "-"], cwd=root)
+
+
+def windows_tests_manifest(packages, harnesses, executables, standard, doctests, root=REPO):
+    return {
+        "root": str(root),
+        "packages": sorted(packages),
+        "harnesses": [f"{pkg}/{target}" for pkg, target in harnesses],
+        "executables": [
+            [pkg, target, repo_relative(exe, root), repo_relative(folder, root)]
+            for (pkg, target), (exe, folder) in sorted(executables.items())
+        ],
+        "standard": [
+            [pkg, target, list(kinds), repo_relative(exe, root), repo_relative(folder, root)]
+            for pkg, target, kinds, exe, folder in standard
+        ],
+        "doctests": doctests[0],
+        "ignored_doctests": doctests[1],
+    }
+
+
+def build_windows_tests(packages, out_dir, *, run_harnesses=False, root=REPO):
+    harnesses = windows_harnesses(run_harnesses)
+    pkg_flags = package_flags(packages, harnesses)
+    runtime = set()
+    executables, standard = build_all_tests(pkg_flags, harnesses, runtime=runtime)
+    files = runtime_files(runtime | {exe for exe, _ in executables.values()} | {entry[3] for entry in standard})
+    out_dir.mkdir(parents=True, exist_ok=True)
+    archive = out_dir / WINDOWS_TESTS_ARCHIVE
+    print(pack_windows_tests(files, archive, root), end="", flush=True)
+    doctests = run_doctests(pkg_flags)
+    manifest = windows_tests_manifest(packages, harnesses, executables, standard, doctests, root)
+    (out_dir / WINDOWS_TESTS_MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
+    print(
+        f"==> windows build: {len(standard)} test binaries, {len(harnesses)} harnesses, "
+        f"{doctests[0]} doctests passed",
+        flush=True,
+    )
+
+
+def load_windows_tests(directory, packages, harnesses, root=REPO):
+    manifest = json.loads((directory / WINDOWS_TESTS_MANIFEST).read_text())
+    if os.path.normcase(manifest["root"]) != os.path.normcase(str(root)):
+        raise ValueError(f"the tests were built in {manifest['root']}, not {root}, so their compiled-in paths are wrong here")
+    wanted = (sorted(packages), [f"{pkg}/{target}" for pkg, target in harnesses])
+    if (manifest["packages"], manifest["harnesses"]) != wanted:
+        raise ValueError(
+            f"the build packed {manifest['packages']} with harnesses {manifest['harnesses']}, "
+            f"but this shard tests {wanted[0]} with {wanted[1]}"
+        )
+    unpack_windows_tests(directory / WINDOWS_TESTS_ARCHIVE, root)
+    executables = {(pkg, target): (root / exe, root / folder) for pkg, target, exe, folder in manifest["executables"]}
+    standard = [(pkg, target, tuple(kinds), root / exe, root / folder) for pkg, target, kinds, exe, folder in manifest["standard"]]
+    return executables, standard, (manifest["doctests"], manifest["ignored_doctests"])
+
+
+def gpui_windows_lib(standard):
+    found = [(exe, folder) for pkg, _, kinds, exe, folder in standard if pkg == "gpui_windows" and "lib" in kinds]
+    if len(found) != 1:
+        raise ValueError(f"the gpui_windows checks need its one lib test binary, found {len(found)}")
+    return found[0]
+
+
+def run_gpui_windows_checks(standard):
+    exe, folder = gpui_windows_lib(standard)
+    ran = []
+    for name, selector, options, count in GPUI_WINDOWS_CHECKS:
+        command = [str(exe), selector, *options]
+        returncode, output = run_logged(command, cwd=folder, env=libtest_env(folder))
+        print(f"+ {exe.name} {selector} {' '.join(options)}\n{output}", end="", flush=True)
+        summaries = [tuple(map(int, row)) for row in SUMMARY.findall(output)]
+        if returncode or len(summaries) != 1 or summaries[0][0] != count:
+            raise ValueError(f"gpui_windows {name}: exit {returncode}, wanted {count} passed, read {summaries}")
+        ran.append(name)
+    return ran
+
+
+def run_windows(packages, output, *, run_harnesses=False, shard=(1, 1), archive=None, gpui_windows_checks=False):
     index, count = shard
     first, last = index == 1, index == count
-    harnesses = list(WINDOWS_PLATFORM_HARNESSES if run_harnesses == "platform" else WINDOWS_HARNESSES) if run_harnesses else []
-    pkg_flags = package_flags(packages, harnesses)
-    executables, standard = build_all_tests(pkg_flags, harnesses)
+    harnesses = windows_harnesses(run_harnesses)
+    if archive is None:
+        pkg_flags = package_flags(packages, harnesses)
+        executables, standard = build_all_tests(pkg_flags, harnesses)
+        doctests = lambda: run_doctests(pkg_flags)
+    else:
+        executables, standard, counted = load_windows_tests(archive, packages, harnesses)
+        doctests = lambda: counted
     every_job, every_test, ignored = windows_libtest_jobs(standard, packages)
     jobs = every_job[index - 1::count]
     expected = {job.identity(name) for job in jobs for name in job.names}
@@ -877,15 +1039,16 @@ def run_windows(packages, output, *, run_harnesses=False, shard=(1, 1)):
         raise ValueError(f"windows: missing {sorted(expected - passed)}, unexpected {sorted(passed - expected)}")
     run_here = harnesses if last else []
     lanes = [[harness_job(executables, pair) for pair in run_here]]
-    doctests, ignored_doctests = 0, 0
+    doctest_count, ignored_doctests = 0, 0
     if first:
-        doctests, ignored_doctests = run_lanes(lanes, beside=lambda: run_doctests(pkg_flags))
+        doctest_count, ignored_doctests = run_lanes(lanes, beside=doctests)
     else:
         run_lanes(lanes)
+    checks = run_gpui_windows_checks(standard) if gpui_windows_checks else []
     finish_portable(
         f"windows {index}/{count}", output, run_here, expected, ignored if first else set(),
-        passed, doctests, ignored_doctests,
-        extra={"shard": [index, count], "listed": sorted(every_test)},
+        passed, doctest_count, ignored_doctests,
+        extra={"shard": [index, count], "listed": sorted(every_test), "checks": checks},
     )
 
 
@@ -1107,6 +1270,13 @@ def main():
     windows_cmd.add_argument("--crates", required=True)
     windows_cmd.add_argument("--harnesses", nargs="?", const="all", choices=("all", "platform"))
     windows_cmd.add_argument("--shard", type=parse_shard, default=(1, 1))
+    windows_cmd.add_argument("--archive", type=Path)
+    windows_cmd.add_argument("--gpui-windows-checks", action="store_true")
+
+    windows_build_cmd = subparsers.add_parser("windows-build")
+    windows_build_cmd.add_argument("out_dir", type=Path)
+    windows_build_cmd.add_argument("--crates", required=True)
+    windows_build_cmd.add_argument("--harnesses", nargs="?", const="all", choices=("all", "platform"))
 
     macos_cmd = subparsers.add_parser("macos")
     macos_cmd.add_argument("report", type=Path)
@@ -1138,6 +1308,14 @@ def main():
             args.report.resolve(),
             run_harnesses=args.harnesses,
             shard=args.shard,
+            archive=args.archive.resolve() if args.archive else None,
+            gpui_windows_checks=args.gpui_windows_checks,
+        )
+    elif args.command == "windows-build":
+        build_windows_tests(
+            [c for c in args.crates.split(",") if c],
+            args.out_dir.resolve(),
+            run_harnesses=args.harnesses,
         )
     elif args.command == "macos":
         run_macos(

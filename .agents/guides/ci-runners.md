@@ -93,7 +93,7 @@ execution environment.
   Blacksmith's own cache, and its macOS runners keep them in GitHub's repository cache (30 GB since December 2026).
   GitHub-hosted runners (the Windows jobs) share that cache, so there pull requests only restore, and `main` saves one cache per UTC day and
   lockfile (keyed by day, so concurrent `main` runs race for one entry and the loser skips). The Windows GPUI
-  shards build the same test binaries, so every shard restores the same cache and only shard 1 saves it. The `Caches` workflow keeps only `main`'s newest copy of each, one prefix per architecture
+  tests compile once in `GPUI Windows (x64) build`, which alone restores and saves that cache; its shards unpack the build's archive. The `Caches` workflow keeps only `main`'s newest copy of each, one prefix per architecture
   (`--main-only` and `--newest-only` in `caches.yml`, checked by `scripts/ci/prune-caches.test.mjs`), and deletes the
   GPUI Linux prefixes outright (`--drop-prefix`), since only Blacksmith saves those now. A full GitHub cache budget turns
   every save read-only ("Cache reservation failed: You have reached your configured budget"), which is why the

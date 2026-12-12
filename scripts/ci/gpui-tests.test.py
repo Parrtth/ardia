@@ -1683,5 +1683,182 @@ class ScopeTest(unittest.TestCase):
             self.assertTrue(scope["macos_attached"])
 
 
+class WindowsArchiveTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.target = self.root / "target" / "debug"
+
+    def put(self, relative, data=b"x"):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def message(self, reason, package_id, **fields):
+        return json.dumps({"reason": reason, "package_id": package_id, **fields})
+
+    def test_the_test_build_collects_what_the_shards_run_and_nothing_built_only_for_compiling(self):
+        local = f"path+file:///{self.root.as_posix()}/crates/ardia-app-host#0.3.0"
+        registry = "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.0"
+        manifest = self.root / "crates" / "ardia-app-host" / "Cargo.toml"
+        app_test = self.target / "deps" / "ardia_app_host-1.exe"
+        harness = self.target / "deps" / "fake_engine-2.exe"
+        binary = self.target / "ardia-app-host.exe"
+        library = self.target / "ardia_app_host.dll"
+        out_dir = self.target / "build" / "ardia-app-host-3" / "out"
+        lines = [
+            self.message("build-script-executed", local, out_dir=str(out_dir)),
+            self.message("build-script-executed", registry, out_dir=str(self.target / "build" / "serde-9" / "out")),
+            self.message("compiler-artifact", local, manifest_path=str(manifest), executable=str(app_test),
+                         profile={"test": True}, target={"name": "ardia_app_host", "kind": ["lib", "cdylib"]},
+                         filenames=[str(app_test)]),
+            self.message("compiler-artifact", local, manifest_path=str(manifest), executable=str(harness),
+                         profile={"test": True}, target={"name": "fake_engine", "kind": ["test"]}, filenames=[str(harness)]),
+            self.message("compiler-artifact", local, manifest_path=str(manifest), executable=str(binary),
+                         profile={"test": False}, target={"name": "ardia-app-host", "kind": ["bin"]}, filenames=[str(binary)]),
+            self.message("compiler-artifact", local, manifest_path=str(manifest), executable=None,
+                         profile={"test": False}, target={"name": "ardia_app_host", "kind": ["lib", "cdylib"]},
+                         filenames=[str(library), str(library) + ".lib", str(self.target / "deps" / "libardia_app_host.rlib")]),
+            self.message("compiler-artifact", f"path+file:///{self.root.as_posix()}/crates/macros#0.1.0",
+                         manifest_path=str(manifest), executable=None, profile={"test": False},
+                         target={"name": "macros", "kind": ["proc-macro"]}, filenames=[str(self.target / "deps" / "macros-4.dll")]),
+            self.message("compiler-artifact", registry, manifest_path=str(self.root / "registry" / "serde" / "Cargo.toml"),
+                         executable=str(self.target / "deps" / "serde-5.exe"),
+                         profile={"test": True}, target={"name": "serde", "kind": ["lib"]}, filenames=[]),
+        ]
+        runtime = set()
+        with patch.object(gpui, "capture", return_value="\n".join(lines)), \
+                patch.object(gpui, "workspace_manifest_names", return_value={manifest.resolve(): "ardia-app-host"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            executables, standard = gpui.build_all_tests(["-p", "ardia-app-host"], [("ardia-app-host", "fake_engine")], runtime=runtime)
+        self.assertEqual(runtime, {out_dir, app_test, harness, binary, library})
+        self.assertEqual(executables[("ardia-app-host", "fake_engine")][0], harness)
+        self.assertEqual([entry[1] for entry in standard], ["ardia_app_host", "fake_engine"])
+        with patch.object(gpui, "capture", return_value="\n".join(lines)), \
+                patch.object(gpui, "workspace_manifest_names", return_value={manifest.resolve(): "ardia-app-host"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gpui.build_all_tests(["-p", "ardia-app-host"])[1], standard, "macOS and Linux collect nothing extra")
+
+    def test_runtime_files_expand_build_script_folders_and_refuse_what_the_build_never_wrote(self):
+        out_dir = self.target / "build" / "gpui_windows-1" / "out"
+        shader = self.put("target/debug/build/gpui_windows-1/out/rounded_clip_shaders.hlsl")
+        nested = self.put("target/debug/build/gpui_windows-1/out/inner/bytes.rs")
+        exe = self.put("target/debug/deps/gpui_windows-2.exe")
+        self.assertEqual(gpui.runtime_files({out_dir, exe}), sorted([shader, nested, exe]))
+        with self.assertRaisesRegex(ValueError, "which doesn't exist"):
+            gpui.runtime_files({self.target / "deps" / "gone.exe"})
+        with self.assertRaisesRegex(ValueError, "outside"):
+            gpui.repo_relative(Path(tempfile.gettempdir()).resolve().parent, self.root)
+
+    def built(self, harnesses):
+        app = self.put("target/debug/deps/ardia_app-1.exe", b"app" * 1000)
+        windows = self.put("target/debug/deps/gpui_windows-2.exe", b"win" * 1000)
+        shader = self.put("target/debug/build/gpui_windows-3/out/rounded_clip_shaders.hlsl", b"hlsl")
+        library = self.put("target/debug/ardia_app_host.dll", b"dll")
+        executables = {pair: (self.put(f"target/debug/deps/{pair[1]}-9.exe"), self.root / "crates" / pair[0]) for pair in harnesses}
+        standard = [
+            ("ardia-app", "ardia_app", ("lib",), app, self.root / "crates" / "ardia-app"),
+            ("gpui_windows", "gpui_windows", ("lib",), windows, self.root / "third_party" / "gpui" / "gpui_windows"),
+        ]
+
+        def build(flags, expected=(), *, runtime=None, **options):
+            runtime.update({shader.parent, library})
+            return executables, standard
+
+        return build, [app, windows, shader, library, *(exe for exe, _ in executables.values())]
+
+    @unittest.skipUnless(gpui.shutil.which("zstd") and gpui.shutil.which("tar"), "needs tar and zstd")
+    def test_a_shard_unpacks_the_one_build_where_it_was_built_and_runs_it_without_compiling(self):
+        harnesses = list(gpui.WINDOWS_HARNESSES)
+        build, files = self.built(harnesses)
+        packed = self.root / "artifact"
+        def doctests(flags):
+            self.assertTrue((packed / gpui.WINDOWS_TESTS_ARCHIVE).is_file(), "the doctests run only once tar is done reading")
+            return 89, 10
+
+        with patch.object(gpui, "build_all_tests", side_effect=build) as compiled, \
+                patch.object(gpui, "run_doctests", side_effect=doctests), \
+                contextlib.redirect_stdout(io.StringIO()):
+            gpui.build_windows_tests(["ardia-app", "gpui_windows"], packed, run_harnesses="all", root=self.root)
+        self.assertEqual(compiled.call_count, 1)
+        self.assertIn("runtime", compiled.call_args.kwargs)
+        manifest = json.loads((packed / gpui.WINDOWS_TESTS_MANIFEST).read_text())
+        self.assertEqual(manifest["root"], str(self.root))
+        self.assertEqual((manifest["doctests"], manifest["ignored_doctests"]), (89, 10))
+        self.assertEqual(manifest["harnesses"], [f"{pkg}/{target}" for pkg, target in harnesses])
+        self.assertTrue(all(not Path(entry[3]).is_absolute() for entry in manifest["standard"]))
+        contents = {path: path.read_bytes() for path in files}
+        gpui.shutil.rmtree(self.root / "target")
+        executables, standard, doctests = gpui.load_windows_tests(packed, ["gpui_windows", "ardia-app"], harnesses, root=self.root)
+        self.assertEqual({path: path.read_bytes() for path in files}, contents)
+        self.assertEqual(doctests, (89, 10))
+        self.assertEqual(standard[1][:3], ("gpui_windows", "gpui_windows", ("lib",)))
+        self.assertEqual(standard[1][3], self.root / "target/debug/deps/gpui_windows-2.exe")
+        self.assertEqual(set(executables), set(harnesses))
+        with self.assertRaisesRegex(ValueError, "this shard tests"):
+            gpui.load_windows_tests(packed, ["ardia-app"], harnesses, root=self.root)
+        with self.assertRaisesRegex(ValueError, "this shard tests"):
+            gpui.load_windows_tests(packed, ["ardia-app", "gpui_windows"], list(gpui.WINDOWS_PLATFORM_HARNESSES), root=self.root)
+        with self.assertRaisesRegex(ValueError, "compiled-in paths are wrong here"):
+            gpui.load_windows_tests(packed, ["ardia-app", "gpui_windows"], harnesses, root=self.root / "elsewhere")
+
+    def test_a_shard_from_the_archive_reports_the_build_doctests_on_shard_one_and_runs_the_gpui_windows_checks_where_asked(self):
+        standard = [("gpui_windows", "gpui_windows", ("lib",), Path("w.exe"), self.root)]
+        jobs = [gpui.LibtestJob("gpui_windows", "gpui_windows", Path("w.exe"), self.root, [f"t{i}"]) for i in range(2)]
+        every_test = {job.identity(name) for job in jobs for name in job.names}
+        reports = []
+        for shard, checks in (((1, 2), False), ((2, 2), True)):
+            output = self.root / f"windows-{shard[0]}.json"
+            with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+                built = stack.enter_context(patch.object(gpui, "build_all_tests"))
+                loaded = stack.enter_context(patch.object(gpui, "load_windows_tests", return_value=({}, standard, (89, 10))))
+                stack.enter_context(patch.object(gpui, "windows_libtest_jobs", return_value=(jobs, every_test, set())))
+                stack.enter_context(patch.object(
+                    gpui, "run_libtest_jobs", side_effect=lambda dealt, **k: {j.identity(n) for j in dealt for n in j.names},
+                ))
+                doctests = stack.enter_context(patch.object(gpui, "run_doctests"))
+                ran = stack.enter_context(patch.object(gpui, "run_gpui_windows_checks", return_value=["window icon"]))
+                gpui.run_windows(["gpui_windows"], output, shard=shard, archive=self.root / "artifact", gpui_windows_checks=checks)
+            built.assert_not_called()
+            doctests.assert_not_called()
+            self.assertEqual(loaded.call_args.args, (self.root / "artifact", ["gpui_windows"], []))
+            self.assertEqual(ran.call_count, int(checks))
+            reports.append(json.loads(output.read_text()))
+        self.assertEqual([report["doctests"] for report in reports], [89, 0])
+        self.assertEqual([report["checks"] for report in reports], [[], ["window icon"]])
+        with contextlib.redirect_stdout(io.StringIO()):
+            gpui.verify_shards("windows", [self.root / "windows-1.json", self.root / "windows-2.json"])
+
+    def test_the_gpui_windows_checks_run_the_built_lib_binary_and_demand_each_exact_count(self):
+        exe = self.root / "gpui_windows-2.exe"
+        standard = [
+            ("gpui_windows", "gpui_windows", ("lib",), exe, self.root),
+            ("gpui_windows", "drop_targets", ("test",), self.root / "drop_targets-3.exe", self.root),
+        ]
+        counts = {selector: count for _, selector, _, count in gpui.GPUI_WINDOWS_CHECKS}
+        commands = []
+
+        def run(command, **options):
+            commands.append(command)
+            return 0, f"test result: ok. {counts[command[1]]} passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.1s\n"
+
+        with patch.object(gpui, "run_logged", side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+            ran = gpui.run_gpui_windows_checks(standard)
+        self.assertEqual(ran, [name for name, _, _, _ in gpui.GPUI_WINDOWS_CHECKS])
+        self.assertEqual(commands, [[str(exe), selector, *options] for _, selector, options, _ in gpui.GPUI_WINDOWS_CHECKS])
+        short = lambda command, **options: (0, "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out;\n")
+        with patch.object(gpui, "run_logged", side_effect=short), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, "window icon: exit 0, wanted 7 passed"):
+            gpui.run_gpui_windows_checks(standard)
+        failed = lambda command, **options: (101, "test result: FAILED. 6 passed; 1 failed;\n")
+        with patch.object(gpui, "run_logged", side_effect=failed), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, "exit 101"):
+            gpui.run_gpui_windows_checks(standard)
+        with self.assertRaisesRegex(ValueError, "found 0"):
+            gpui.run_gpui_windows_checks(standard[1:])
+
+
 if __name__ == "__main__":
     unittest.main()

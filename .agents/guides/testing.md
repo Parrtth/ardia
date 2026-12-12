@@ -411,13 +411,20 @@ because a process per test costs about 60 ms there and cancels out the paralleli
 sweep that runs for a minute holds one core while every other test finishes around it. Split such a sweep into one test
 per case or part, with a test that proves the parts still cover every case (`config_matrix`,
 `nested_fold` and `command_routes` show the pattern). Windows runs `race_lab::` chunks first and two at a time.
-The 4-vCPU Windows runner is the slowest GPUI lane, so `GPUI Windows (x64)` runs as matrix shards: every
-shard builds the same test binaries with the same flags, lists the same chunks and runs chunk `k` of every
-`n` (`--shard k/n`), shard 1 also runs the doctests, the `gpui_windows` checks (window icon, foreign window shade,
-window frame, file dialogs, shadow knockout, built with the same `GPUI_TEST_PROFILE` so they reuse its binaries)
-whenever `gpui_windows` is tested, and saves the cache, and the last shard runs the attached harnesses. The
-`GPUI Windows shards` job then checks the shard reports: one report from every shard, one shared test inventory,
-and every listed test passed on exactly one shard. A chunk that takes a minute or more prints its test names.
+The 4-vCPU Windows runner is the slowest GPUI lane, so `GPUI Windows (x64) build` compiles the test binaries
+once (`gpui-tests.py windows-build`), packs every test, harness and non-test binary, workspace cdylib and
+workspace build-script `OUT_DIR` (the `gpui_windows` debug shaders, the `fake_engine` DLL) into one zstd tar beside a
+`manifest.json` of their repo-relative paths, then runs the doctests (after the pack, so a doctest rebuild can't
+change a file tar is reading), uploads the archive as `gpui-windows-tests`, and saves the cache. The `GPUI Windows (x64) shard k` matrix jobs then run no Rust toolchain: each unpacks the archive
+into the same `D:\a\ardia\ardia` checkout (the binaries carry compiled-in `CARGO_MANIFEST_DIR` and `OUT_DIR`
+paths, so the manifest refuses any other root), lists the same chunks and runs chunk `k` of every `n`
+(`--archive ... --shard k/n`). Shard 1 reports the build's doctests, the second shard (or a lone one) runs the
+`gpui_windows` checks (window icon, foreign window shade, window frame, taskbar icon, file dialogs, shadow knockout,
+`GPUI_WINDOWS_CHECKS` in `gpui-tests.py`, each with its exact passing count) from the built lib test binary
+whenever `gpui_windows` is tested, and the last shard runs the attached harnesses. The `GPUI Windows shards` job
+fails when the build or any shard failed, and checks the shard reports: one report from every shard, one shared
+test inventory, and every listed test passed on exactly one shard. A chunk that takes a minute or more prints its
+test names.
 Linux already runs every portable test, so a pull request runs only the Windows tests its diff can change
 (`windows_tests` from `scripts/ci/gpui-plan.py`). `all`, two shards of every Windows crate in scope with the
 harnesses, when it touches `crates/**/*windows*`, `third_party/**/*windows*`, the workspace manifest, lockfile or

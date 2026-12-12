@@ -299,27 +299,53 @@ test("gpui.yml builds GPUI Linux once on a 32-vCPU Blacksmith runner with mold, 
   assert.match(repoFile("scripts/ci/gpui-linux-dev-packages.sh"), / mold /, "the dev packages install mold");
 });
 
-test("gpui.yml runs Windows tests by the plan's scope, every Windows-only check with the test profile it built and a green shard check when none ran", () => {
+test("gpui.yml builds the Windows tests once, runs them in shards by the plan's scope with every Windows-only check, and a green shard check when none ran", () => {
   const text = workflow("gpui.yml");
+  const build = text.match(/^  windows-build:\n((?: {4}[^\n]*\n|\n)+)/m)?.[1];
+  assert.ok(build, "gpui.yml has a windows-build job");
+  assert.match(build, /^    name: GPUI Windows \(x64\) build$/m);
+  assert.match(build, /&& needs\.plan\.outputs\.windows_tests != 'none' \}\}$/m, "a pull request with no Windows tests in scope starts no Windows runner");
+  assert.match(build, /^      GPUI_CRATES: \$\{\{ needs\.plan\.outputs\.windows_test_crates_csv \}\}$/m);
+  assert.match(build, /^      HARNESSES: \$\{\{ needs\.plan\.outputs\.windows_tests \}\}$/m, "all builds every Windows harness, platform only gpui_platform's attached window");
+  assert.match(build, /gpui-tests\.py windows-build "\$RUNNER_TEMP\/gpui-windows-tests" --crates "\$GPUI_CRATES" --harnesses "\$HARNESSES"/);
+  assert.match(build, /^          name: gpui-windows-tests\n          path: \$\{\{ runner\.temp \}\}\/gpui-windows-tests\n/m);
+  assert.match(build, /^          compression-level: 0$/m, "the archive is already zstd, so the upload doesn't deflate it again");
+  assert.match(build, /^          retention-days: 7$/m, "a shard re-run of failed jobs a day or more later still finds the build it needs, like the shard reports it is checked against");
+  assert.match(build, /^          save: \$\{\{ steps\.env\.outputs\.save \}\}$/m, "the one job that compiles saves the cache");
   const windows = text.match(/^  windows:\n((?: {4}[^\n]*\n|\n)+)/m)?.[1];
   assert.ok(windows, "gpui.yml has a windows job");
-  assert.match(windows, /&& needs\.plan\.outputs\.windows_tests != 'none' \}\}$/m, "a pull request with no Windows tests in scope starts no Windows runner");
+  assert.match(windows, /^    name: GPUI Windows \(x64\) shard \$\{\{ matrix\.shard \}\}$/m, "the shard check names stay");
+  assert.match(windows, /^    needs: \[plan, windows-build\]\n    if: \$\{\{ !cancelled\(\) && needs\.windows-build\.result == 'success' \}\}$/m);
   assert.match(windows, /^        shard: \$\{\{ fromJSON\(needs\.plan\.outputs\.windows_shards\) \}\}$/m);
-  assert.match(windows, /^      WINDOWS_CHECKS: \$\{\{ \(matrix\.shard == 2 \|\| strategy\.job-total == 1\) && /m, "the one-off gpui_windows checks run beside the second shard, not the first that also runs the doctests");
+  assert.match(windows, /^      WINDOWS_CHECKS: \$\{\{ \(matrix\.shard == 2 \|\| strategy\.job-total == 1\) && /m, "the one-off gpui_windows checks run beside the second shard, not the first that reports the doctests");
   assert.match(windows, /^      GPUI_CRATES: \$\{\{ needs\.plan\.outputs\.windows_test_crates_csv \}\}$/m);
-  assert.match(windows, /^      HARNESSES: \$\{\{ needs\.plan\.outputs\.windows_tests \}\}$/m, "all runs every Windows harness, platform only gpui_platform's attached window");
-  assert.match(windows, /--crates "\$GPUI_CRATES" --harnesses "\$HARNESSES" --shard "\$SHARD"/);
+  assert.match(windows, /^      HARNESSES: \$\{\{ needs\.plan\.outputs\.windows_tests \}\}$/m);
+  assert.match(windows, /--crates "\$GPUI_CRATES" --harnesses "\$HARNESSES" --shard "\$SHARD" --archive "\$RUNNER_TEMP\/gpui-windows-tests"/);
+  assert.match(windows, /\[ "\$WINDOWS_CHECKS" = true \] && args\+=\(--gpui-windows-checks\)/);
+  assert.match(windows, /^          name: gpui-windows-tests\n          path: \$\{\{ runner\.temp \}\}\/gpui-windows-tests\n/m, "every shard downloads the one build");
+  assert.doesNotMatch(windows, /rust-env|rust-cache-save|cargo /, "a shard compiles nothing");
+  const linux = text.match(/^  linux:\n((?: {4}[^\n]*\n|\n)+)/m)[1];
   const overrides = [...repoFile("scripts/ci/gpui-tests.py").matchAll(/"--config", "(profile\.test\.package\.[\w-]+\.opt-level=\d+)"/g)].map(([, flag]) => `--config ${flag}`).join(" ");
   assert.ok(overrides, "gpui-tests.py raises some packages' test opt-level");
-  for (const job of [windows, text.match(/^  linux:\n((?: {4}[^\n]*\n|\n)+)/m)[1]]) {
-    assert.equal(job.match(/^      GPUI_TEST_PROFILE: (.+)$/m)?.[1], overrides, "the one-off cargo test steps reuse the binaries gpui-tests.py built");
-  }
-  const checks = [...windows.matchAll(/^          (.+)\n          cargo test --locked (\S+) -p gpui_windows /gm)];
-  assert.equal(checks.length, 6);
-  for (const [, read, profile] of checks) assert.deepEqual([read, profile], ['read -ra profile <<<"$GPUI_TEST_PROFILE"', '"${profile[@]}"']);
-  assert.equal(windows.match(/^        if: env\.WINDOWS_CHECKS == 'true'$/gm)?.length, 6);
+  assert.equal(linux.match(/^      GPUI_TEST_PROFILE: (.+)$/m)?.[1], overrides, "the one-off cargo test steps reuse the binaries gpui-tests.py built");
+  const gpuiTests = repoFile("scripts/ci/gpui-tests.py");
+  const checks = gpuiTests.match(/^GPUI_WINDOWS_CHECKS = \(\n((?: {4}[^\n]*\n)+)\)/m)?.[1] ?? "";
+  assert.deepEqual(
+    [...checks.matchAll(/^ {4}\("([^"]+)", "([^"]+)", (\([^)]*\)), (\d+)\),$/gm)].map(([, , selector, options, count]) => [selector, options, Number(count)]),
+    [
+      ["window_icon::", "()", 7],
+      ["foreign_window_shade::", '("--test-threads=1",)', 11],
+      ["window_frame::", '("--test-threads=1",)', 7],
+      ["taskbar_icon::", '("--test-threads=1",)', 7],
+      ["dialog::tests::", '("--include-ignored", "--test-threads=1")', 13],
+      ["fast::layers::tests::a_knocked_out_shadow", "()", 1],
+    ],
+    "every gpui_windows check keeps its selector, options and exact passing count",
+  );
   const shards = text.match(/^  windows-shards:\n((?: {4}[^\n]*\n|\n)+)/m)?.[1];
+  assert.match(shards, /^    needs: \[plan, windows-build, windows\]$/m);
   assert.match(shards, /if \[ "\$WINDOWS_TESTS" = none \]; then\n[^\n]*\n {12}exit 0\n/);
+  assert.match(shards, /\[ "\$BUILD_RESULT" = success \] \|\| \{ echo "::error::GPUI Windows \(x64\) build ended \$BUILD_RESULT"; exit 1; \}/, "a failed build fails the shard check, not just skips the shards");
   assert.equal(shards.match(/^        if: needs\.plan\.outputs\.windows_tests != 'none'$/gm)?.length, 3);
   const plan = text.match(/^  plan:\n((?: {4}[^\n]*\n|\n)+)/m)?.[1];
   assert.ok(plan.indexOf("      - id: draft\n") < plan.indexOf("      - id: scope\n"), "the label step runs before the plan reads it");
