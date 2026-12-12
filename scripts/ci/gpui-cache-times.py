@@ -74,6 +74,10 @@ def agreed_times(receipts):
     return agreed
 
 
+def holds_artifacts(target_dir):
+    return target_dir.is_dir() and any(target_dir.iterdir())
+
+
 def restore_times(commit, cached):
     supports_symlinks = os.utime in os.supports_follow_symlinks
     count = 0
@@ -100,10 +104,14 @@ def main():
     parser.add_argument("--crates", default="")
     args = parser.parse_args()
     if args.command == "restore":
-        if all(receipt.is_file() for receipt in args.receipt):
-            agreed = agreed_times([json.loads(receipt.read_text()) for receipt in args.receipt])
+        present = [receipt for receipt in args.receipt if receipt.is_file()]
+        stale = [receipt for receipt in args.receipt if not receipt.is_file() and holds_artifacts(receipt.parent)]
+        if present and not stale:
+            agreed = agreed_times([json.loads(receipt.read_text()) for receipt in present])
             count = restore_times(args.commit, agreed)
-            print(f"Restored timestamps for {count} unchanged paths")
+            empty = [str(receipt.parent) for receipt in args.receipt if receipt not in present]
+            beside = f"; {', '.join(empty)} holds no artifacts, so it builds from scratch" if empty else ""
+            print(f"Restored timestamps for {count} unchanged paths{beside}")
         else:
             missing = ", ".join(str(receipt) for receipt in args.receipt if not receipt.is_file())
             print(f"Restored no timestamps: no receipt at {missing}")
