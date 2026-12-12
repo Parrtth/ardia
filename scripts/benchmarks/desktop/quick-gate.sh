@@ -13,6 +13,9 @@
 # profile swipe → main-thread run-loop turn p99, new window → on screen. A row fails when the pooled ranges separate
 # or the candidate is worse in both rounds by more than the control's own round-to-round spread (gate-verdict.mjs).
 # Both copies are signed ad hoc (scratch launches use the mock keychain), so it runs over ssh with a locked keychain.
+# INT, TERM or HUP (scripts/agent/locked passes them to this script alone) stops the running bench's whole process group,
+# waits for it, stops the app instances under --out (bench-sweep.mjs) and exits 130, 143 or 129, so the perflab lock is
+# never given back while a bench still runs.
 # Exit: 0 pass, 1 a row fails, 2 a round is invalid, 10 no candidate or control, 12 prepare, 13 and 14 the rounds,
 # 15 no verdict or it couldn't be saved, 64 usage or an --out too deep for the control socket,
 # 75 the perflab lock stayed busy (GATE_LOCK_WAIT seconds, default 1800).
@@ -96,15 +99,48 @@ control_version="$(info "$ctrl_app" CFBundleShortVersionString)"
 echo "quick-gate: $version (candidate) against $control_version (control) in $out"
 bench=(node "$here/native-bench.mjs" --port "$port" --quick --template-cache "$out/templates")
 labels=(--label candidate --control-label control)
+child=""
+# shellcheck disable=SC2329
+stop_on() {
+  local signal="$1" exit_code="$2"
+  trap '' INT TERM HUP
+  if [ -n "$child" ]; then
+    kill -"$signal" -- -"$child" 2>/dev/null || kill -"$signal" "$child" 2>/dev/null || true
+    for _ in $(seq 1 150); do
+      kill -0 "$child" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -KILL -- -"$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  if node "$here/bench-sweep.mjs" stop --under "$out" >&2; then
+    echo "quick-gate: stopped by SIG$signal; the bench and its app instances are gone" >&2
+  else
+    echo "quick-gate: stopped by SIG$signal; couldn't confirm all app instances under $out exited" >&2
+  fi
+  exit "$exit_code"
+}
+trap 'stop_on INT 130' INT
+trap 'stop_on TERM 143' TERM
+trap 'stop_on HUP 129' HUP
+in_own_group() {
+  local log="$1" rc=0
+  shift
+  python3 -I -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@" > "$log" 2>&1 &
+  child=$!
+  wait "$child" || rc=$?
+  child=""
+  return "$rc"
+}
 code=12
-"${bench[@]}" --adhoc --only prepare --app "$cand_app" --control "$ctrl_app" "${labels[@]}" --out "$out/prep" > "$out/prep.log" 2>&1 ||
+in_own_group "$out/prep.log" "${bench[@]}" --adhoc --only prepare --app "$cand_app" --control "$ctrl_app" "${labels[@]}" --out "$out/prep" ||
   die "the prepare failed ($out/prep.log)"
 rounds=()
 for r in 1 2; do
   dir="$out/round$r"
   rm -rf "$dir"
-  if ! caffeinate -d -i "${bench[@]}" --prepared --app "$out/prep/candidate/app/Ardia.app" --control "$out/prep/control/app/Ardia.app" \
-    "${labels[@]}" --out "$dir" > "$dir.log" 2>&1; then
+  if ! in_own_group "$dir.log" caffeinate -d -i "${bench[@]}" --prepared --app "$out/prep/candidate/app/Ardia.app" \
+    --control "$out/prep/control/app/Ardia.app" "${labels[@]}" --out "$dir"; then
     code=$((12 + r)) die "round $r failed ($dir.log)"
   fi
   echo "quick-gate: round $r done"
