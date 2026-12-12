@@ -139,7 +139,7 @@ impl AppCoordinator {
         let state = self.store().snapshot();
         let keys = click_keys(
             &crate::peek_links::last_mouse_up(),
-            Instant::now(),
+            self.clock_now(),
             crate::peek_links::peek_test_hooks(),
         )
         .filter(|_| self.opened_by_click(engine_tab, disposition));

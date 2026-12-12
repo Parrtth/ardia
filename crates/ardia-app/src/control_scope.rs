@@ -145,4 +145,27 @@ mod tests {
             "a test that starts a ControlServer in the process-wide scope shares its sessions, event queues and teardown with every other such test in the binary: {unscoped:?}. Enter ControlScope::isolated() before building the coordinator and keep the guard until the server drops"
         );
     }
+
+    #[test]
+    fn every_test_that_answers_a_hook_question_holds_the_coordinator_clock() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        let dispatcher = root.join("ipc.rs");
+        let mut unheld: Vec<String> = files
+            .iter()
+            .filter(|file| **file != dispatcher)
+            .filter(|file| {
+                std::fs::read_to_string(file).is_ok_and(|text| {
+                    text.contains("control_decide::answer(") && !text.contains("set_clock(")
+                })
+            })
+            .map(|file| file.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        unheld.sort();
+        assert!(
+            unheld.is_empty(),
+            "these tests answer hook questions on the real clock, so a runner stall past the 250 ms decide deadline settles the question before the answer lands: {unheld:?}. Hold the coordinator clock with AppCoordinator::set_clock before the question is asked"
+        );
+    }
 }

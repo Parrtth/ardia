@@ -66,6 +66,20 @@ pub(crate) fn set_offers_webkit(on: bool) {
     OFFERS_WEBKIT.with(|offers| offers.set(on));
 }
 
+#[must_use]
+pub(crate) struct OfferingWebkit(());
+
+impl Drop for OfferingWebkit {
+    fn drop(&mut self) {
+        set_offers_webkit(false);
+    }
+}
+
+pub(crate) fn offer_webkit() -> OfferingWebkit {
+    set_offers_webkit(true);
+    OfferingWebkit(())
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn webkit_page_url(tab: &TabId) -> Option<String> {
     WEBKIT_PAGES.with(|pages| pages.borrow().get(tab).cloned())
