@@ -146,16 +146,22 @@ function DrawnPageMenu({ tabId, model, open, onHidden, onToneCoverage }: PageMen
   ) : null;
   const tappedAway = isPrivate ? undefined : () => countUsage("page_menu_tapped_away");
   const [wordsHeight, setWordsHeight] = useState<number | null>(null);
+  const [siteHeight, setSiteHeight] = useState<number | null>(null);
   if (design === "material" && docked) {
     return <DockedPageMenu tabId={tabId} tab={tab} model={model} page={page} open={open} onHidden={hidden} onTranslate={translate} onToneCoverage={onToneCoverage}>{confirmation}</DockedPageMenu>;
   }
   if (redesigned) {
+    const fittedHeight = page === "siteSettings" ? (siteHeight ?? wordsHeight) : wordsHeight;
+    const hiddenOnMain = () => {
+      hidden();
+      if (!pageUi().menuOpen && pageUi().menuOpening === opening && pageUi().menuPage !== "main") closeMenuSubpage();
+    };
     return (
-      <Sheet open={open} onDismiss={closePageMenu} onHidden={hidden} onShown={menuArrived} fill={ink.solid} onTapAway={tappedAway} grabber floating={FLOATING_MENU} catchUpPingMs={MENU_CATCH_UP_PING_MS} contentHeight={page === "siteSettings" ? undefined : (wordsHeight ?? undefined)}>
+      <Sheet open={open} onDismiss={closePageMenu} onHidden={hiddenOnMain} onShown={menuArrived} fill={ink.solid} onTapAway={tappedAway} grabber floating={FLOATING_MENU} catchUpPingMs={MENU_CATCH_UP_PING_MS} contentHeight={fittedHeight ?? undefined}>
         {confirmation}
         <LayoutAnimationConfig skipEntering>
           <Animated.View key={page} entering={FadeIn.duration(tabsMotion.surfaceFade).reduceMotion(ReduceMotion.Never)} exiting={FadeOut.duration(tabsMotion.surfaceFade).reduceMotion(ReduceMotion.Never)} style={styles.subpageSwap}>
-            {page === "siteSettings" ? <MenuSiteSettings /> : <PageMenuWords tabId={tabId} model={model} onTranslate={translate} showing={opening} edges={SHEET_MENU_EDGES} onContentHeight={setWordsHeight} />}
+            {page === "siteSettings" ? <MenuSiteSettings onContentHeight={setSiteHeight} /> : <PageMenuWords tabId={tabId} model={model} onTranslate={translate} showing={opening} edges={SHEET_MENU_EDGES} onContentHeight={setWordsHeight} />}
           </Animated.View>
         </LayoutAnimationConfig>
       </Sheet>
@@ -371,10 +377,10 @@ function MenuMain({ tabId, model, onTranslate }: { tabId: string; model: MenuMod
   );
 }
 
-function MenuSiteSettings() {
+function MenuSiteSettings({ onContentHeight }: { onContentHeight?: (height: number) => void }) {
   const theme = useTheme();
   return (
-    <ScrollView contentContainerStyle={styles.subpage} bounces={false}>
+    <ScrollView contentContainerStyle={styles.subpage} bounces={false} onContentSizeChange={onContentHeight ? (width, height) => (pageUi().menuOpen && width > pageMenuCards.padding * 2 + 1 ? onContentHeight(height) : undefined) : undefined}>
       <View style={styles.subpageBar}>
         <CapsuleButton icon="chevronLeft" label="Back" enabled onPress={closeMenuSubpage} />
         <Text accessibilityRole="header" style={[font.body, styles.subpageTitle, { color: theme.label }]} numberOfLines={1}>

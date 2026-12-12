@@ -6275,13 +6275,14 @@ docked Material menu, Duo):
   Site and, outside private tabs, a switch for each of camera, microphone and location the site holds (off revokes it). A grant belongs to the
   page when their origins match (`siteOrigin` in `lib/siteOrigin.ts`: scheme, host and non-default port, so
   `www.` and ports count, two ports on one host stay apart, and Android's `https://host/` form matches).
-  Below them, on both phones, are the every-site settings (Content blocking with Filter Lists and Trusted Sites, the
-  Night Shade default, Swipe to Navigate, Collapse Bottom Bar) in the same page (owner, 2026-12-12: one tap reaches all
-  of them; this replaces 2026-12-07's single All Site Settings row). On iPhone they are `ExpoSiteSettingsSections`, the
-  same sections as Settings › Site settings; Filter Lists and Trusted Sites wait for the menu sheet to dismiss before
-  opening Settings › Site settings › that page (`openAllSiteSettings` with a route), so Settings stays one back away.
-  Android's drawn menu lists `SiteSettingsGroups` under the site's rows. It is offered only on a web page
-  (`menuPage: "siteSettings"`, `openSiteSettings`).
+  Below them, on both phones, one All Site Settings row, with a footer naming what it holds (`ALL_SITE_SETTINGS` in
+  `SitePages.tsx`), opens Settings › Site settings, where the every-site settings stay: Content blocking with Filter
+  Lists and Trusted Sites, the Night Shade default, Swipe to Navigate, Collapse Bottom Bar and every site's
+  permissions (2026-12-12, later the same day: the page holds one Night Shade, the site's; this replaces the
+  every-site sections listed under the site's rows, which put a second Night Shade on the page). On iPhone the row
+  waits for the menu sheet to dismiss before opening Settings (`openAllSiteSettings`); Android's drawn menu closes
+  and opens it at once (`openSiteSettingsPage`). It is offered only on a web page (`menuPage: "siteSettings"`,
+  `openSiteSettings`).
   On iPhone the page replaces the menu's content in the same sheet, with no sideways push (owner, 2026-12-12: no
   slide from the right; this replaces 2026-12-07's push inside the sheet's `NavigationStack`). The sheet's pathless
   `NavigationStack` shows either the menu's rows, with its navigation bar hidden (`navigationBarHidden`, an `ardia.`
@@ -6290,23 +6291,29 @@ docked Material menu, Duo):
   `Toggle`s, and a system `Stepper` for Page Zoom (one adjustable element whose value reads the percentage; the
   percentage beside it resets to 100%). Which one shows follows `menuPage` (`openSiteSettings` opens it; Back calls
   `closeMenuSubpageFromNative`, which applies only to the presentation that sent it). A URL change in the same tab
-  returns the sheet to the menu. The sheet grows to the large detent for the site page so the whole page shows at
-  once, and going back returns to the menu's height. The Form's corners and insets are the system's own.
-  When the site's rows show, the every-site sections are titled "Content blocking on all sites" and "Browsing on all
-  sites", and their Night Shade picker reads "Default Night Shade" so it is not mistaken for the site's switch
-  (`everySiteTitles` in `SitePages.tsx`, on both phones); Settings › Site settings keeps the plain titles. As before
-  #7744, the page lists only this site's permissions; every site's grants stay in Settings › Site settings.
+  returns the sheet to the menu. The site page opens at the medium detent where available and can expand to
+  the large detent. Back restores the menu's height. The Form's corners and insets are the system's own.
+  As before #7744, the page lists only this site's permissions; every site's grants stay in Settings › Site settings.
   Earlier versions were dropped: a drawn card that rose over the dimmed menu with a drawn Back (2026-11-28 to
   2026-12-07), a push inside the sheet's `NavigationStack` (2026-12-07 to 2026-12-12), swapping the menu sheet's
   content to Settings at the large stop, and a second SwiftUI sheet presented from the menu's (a sheet on a sheet).
-  Android's drawn sheet cross-fades to the same page, and its back returns to the menu.
+  Android's drawn sheet cross-fades to the same page, and its back returns to the menu. Its floating card fits the
+  page's measured height, as it fits the menu's rows, so a short page ends with the card instead of leaving the full
+  sheet blank below it; a page taller than the screen stops at the safe top and scrolls. Once the card has hidden it
+  returns to the menu, so a reopen never swaps the page and the card's height in the commit that starts its spring.
 - The menu's own rows follow the concentric rule on iPhone (owner, 2026-11-30 and 2026-12-07: every corner concentric
   with the sheet's, every gap equal to the 12 pt inset). The capsule's top corners are the sheet's 38 pt less the 12 pt
   inset, and the last group's bottom corners are the floating sheet's (the screen's corner radius less the sheet's 8 pt
   float) less the inset (`SYSTEM_MENU_EDGES` in `SystemPageMenu.tsx`, passed to `PageMenuWords` as `edges`). The
   sheet's height detent is the rows' height less the bottom safe-area inset (`menuDetents`), because the system sheet
   adds that inset below a height detent; the rows now end one 12 pt inset above the sheet's bottom, as the card does,
-  instead of about 45 pt above it. The gap between groups and between tiles is the same 12 pt as the inset
+  instead of about 45 pt above it. When the rows are taller than the window less its top and bottom insets (landscape),
+  the sheet stops at its tallest and the rows keep the bottom inset, so the last row scrolls clear of the home
+  indicator. The sheet is painted in the menu's fill (`presentationBackground`), and the fill runs under the landscape
+  side insets with the rows padded by the larger of them, so no band of the sheet's own background shows beside the
+  rows. The four action tiles are a fixed 56 pt tall (`pageMenuCards.tileHeight`) with a 26 pt glyph and 12 pt corners
+  in portrait and landscape, so a wide sheet gets wide, short tiles instead of tiles as tall as they are wide, on every
+  page menu look; tiles that wrap at large text keep growing with their captions. The gap between groups and between tiles is the same 12 pt as the inset
   (`pageMenuCards.sectionGap`, `tileGap`). Content Blockers (the site's ads, trackers and cookie banners together) is a system SwiftUI `Toggle` hosted in the row
   (`Host` with `labelsHidden`, the row's words hidden from VoiceOver so the switch reads as one element). It and
   Desktop Site close the menu because they reload the page, as Safari's Request Desktop Website does; Night Shade,
@@ -6679,19 +6686,12 @@ Custom theme (the Mac's custom profile theme on the phone, 2026-11-22):
   demo theme: three colours, intensity 0.8, Sand noise at 0.7, blur 0.5 and 225°. `-ArdiaSettingsPage theme` opens
   the editor.
 
-Site Settings (`SiteSettingsPage.swift`):
-- Until 2026-11-28, from the page menu's Site Settings it opened inside the page menu's own sheet, which grew to the large stop (#4529,
-  the `openSiteSettingsSheet` action): the sheet's content becomes Settings' navigation with Site Settings as its first
-  page, so it keeps Settings' inline title, Done button, 12 pt list top and grouped colours, and nothing is dismissed
-  first. It used to close the menu and then present the Settings sheet, which showed the page between the two (the
-  owner: Site Settings should come up straight from the menu). The page menu now opens its own card instead (the site first, then these same settings),
-  so this page is reached only from Settings › Site Settings, as a pushed page. `ExpoSettingsDone` is the one Done toolbar both use. Watch
-  `site_permissions_revoked`.
-- The page menu's Site Settings is not this page any more: it is the card described under "Page menu, Site Settings
-  and the deck menu", which carries the same settings below the site's own. Night Shade, Page Zoom and Desktop Site left the page menu for it (#4529). Night Shade and Page Zoom were already kept per site (the site
-  preferences' `nightShade` and `pageZoom`, over the global Night Shade default); Desktop Site still applies to the
-  tab. Page Zoom is one filled capsule of minus, percentage and plus in the label colour, as the page menu's was. Watch `page_menu_site_settings_opened` and the three `site_settings_*_changed`
-  counts.
+Site Settings:
+- Settings › Site settings and the page menu's All Site Settings row both open the browser-wide settings.
+  The page menu first shows the controls for the current site. See "Page menu, Site Settings and the deck menu".
+- Night Shade and Page Zoom are stored per site. Desktop Site applies to the tab. The browser-wide Night Shade
+  setting supplies the default. Watch `site_permissions_revoked`, `page_menu_site_settings_opened` and the three
+  `site_settings_*_changed` counts.
 - Toggles "Block Ads" ("hand.raised.fill", #FF5A5F), "Block Trackers" ("eyeglasses", #FFC829), "Block Cookie
   Banners" ("list.bullet.rectangle.portrait.fill", #FF901A); links "Filter Lists" (`LabeledContent` count,
   "line.3.horizontal.decrease", neutral) and "Trusted Sites" (count, "checkmark.shield.fill", #3EA82E).

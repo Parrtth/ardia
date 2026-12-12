@@ -136,13 +136,9 @@ function AllowedSite({ grant, divider }: { grant: SitePermissionGrant; divider: 
 
 const SITE_FAVICON = 22;
 
-export const everySiteTitles = (besideSite: boolean) =>
-  besideSite
-    ? { blocking: "Content blocking on all sites", browsing: "Browsing on all sites", nightShade: "Default Night Shade" }
-    : { blocking: undefined, browsing: undefined, nightShade: "Night Shade" };
+export const ALL_SITE_SETTINGS = { title: "All Site Settings", footer: "Content blocking, filter lists, trusted sites and defaults for every site." } as const;
 
-export function SiteSettingsGroups({ openRoute, besideSite = false }: { openRoute: (route: SettingsRoute) => void; besideSite?: boolean }) {
-  const titles = everySiteTitles(besideSite);
+export function SiteSettingsGroups({ openRoute }: { openRoute: (route: SettingsRoute) => void }) {
   const design = useDesign();
   const state = useBlocking((s) => s.state);
   const nightShade = useEngines((s) => s.nightShade);
@@ -152,7 +148,7 @@ export function SiteSettingsGroups({ openRoute, besideSite = false }: { openRout
   const collapses = bottomBarCollapses(design, usePreferences((p) => p.collapsesBottomBar));
   return (
     <>
-      <Group header={titles.blocking}>
+      <Group>
         <ToggleRow title="Block Ads" icon="handRaised" tint={settingsTint.ads} value={state?.blocksAds ?? true} divider onChange={(on) => setBlockingCategory("ads", on)} />
         <ToggleRow title="Block Trackers" icon="eyeglasses" tint={settingsTint.trackers} value={state?.blocksTrackers ?? true} divider onChange={(on) => setBlockingCategory("trackers", on)} />
         <ToggleRow
@@ -166,8 +162,8 @@ export function SiteSettingsGroups({ openRoute, besideSite = false }: { openRout
         <NavRow title="Filter Lists" icon="line3HorizontalDecrease" tint={settingsTint.neutral} value={formatNumber(enabledLists)} divider onPress={() => openRoute({ page: "filterLists" })} />
         <NavRow title="Trusted Sites" icon="checkmarkShield" tint={settingsTint.green} value={trusted ? String(trusted) : "None"} onPress={() => openRoute({ page: "trustedSites" })} />
       </Group>
-      <Group header={titles.browsing}>
-        <PickerRow title={titles.nightShade} icon="moonFill" tint={settingsTint.nightShade} options={NIGHT_SHADE} selected={nightShade} divider onSelect={setDefaultNightShade} />
+      <Group>
+        <PickerRow title="Night Shade" icon="moonFill" tint={settingsTint.nightShade} options={NIGHT_SHADE} selected={nightShade} divider onSelect={setDefaultNightShade} />
         <PickerRow
           title="Swipe to Navigate"
           icon="handDrawFill"

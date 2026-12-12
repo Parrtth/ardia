@@ -25,7 +25,7 @@ import { onboardingBack } from "../onboarding/store";
 import { refreshSitePermissions } from "../settings/sitePermissions";
 import { refreshSettings } from "../settings/actions";
 import { notePageDark } from "../settings/appearance";
-import { openSettings, openSettingsPage, popSettings, pushSettings, type SettingsRoute } from "../settings/nav";
+import { openSettings, openSettingsPage, popSettings } from "../settings/nav";
 import { pinToMac, sendTab } from "../sync/actions";
 import type { SyncedDevice } from "../../platform/sync";
 import { linkToCopy } from "./linkCopy";
@@ -440,22 +440,15 @@ export function closeMenuSubpageFromNative(token: number) {
 
 export const siteSettingsInMenu = (ui: { menuOpen: boolean; menuPage: string } = pageUi()) => ui.menuOpen && ui.menuPage === "siteSettings";
 
-export function openAllSiteSettings(token: number, siteOpening: number, route: SettingsRoute | null = null) {
+export function openAllSiteSettings(token: number, siteOpening: number) {
   const ui = pageUi();
   if (opening?.id !== token || !siteSettingsInMenu(ui) || ui.siteSettingsOpening !== siteOpening) return;
-  afterPageMenu(
-    () => {
-      openSettingsPage({ page: "siteSettings" });
-      if (route) pushSettings(route);
-    },
-    { sameDocument: false, waitForDismissal: true },
-  );
+  afterPageMenu(() => openSettingsPage({ page: "siteSettings" }), { sameDocument: false, waitForDismissal: true });
 }
 
-export function openSiteSettingsRoute(route: SettingsRoute) {
+export function openSiteSettingsPage() {
   closePageMenu();
   openSettingsPage({ page: "siteSettings" });
-  pushSettings(route);
 }
 
 type SiteChange = "site_settings_zoom_changed" | "site_settings_night_shade_changed" | "site_settings_desktop_site_changed";

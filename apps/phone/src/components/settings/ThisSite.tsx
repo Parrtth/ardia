@@ -1,6 +1,6 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { liveTab } from "../../state/tabs/tabIndex";
-import { openSiteSettingsRoute, resetSiteZoom, setDesktopSite, setNightShadeOn, siteSettingsInMenu, siteSettingsZoomContext, zoomIn, zoomOut } from "../../state/page/actions";
+import { openSiteSettingsPage, resetSiteZoom, setDesktopSite, setNightShadeOn, siteSettingsInMenu, siteSettingsZoomContext, zoomIn, zoomOut } from "../../state/page/actions";
 import { useMenuModel } from "../../state/page/hooks";
 import type { MenuModel } from "../../state/page/pageMenu";
 import { usePageUi } from "../../state/page/store";
@@ -12,8 +12,8 @@ import { font, MaterialIconButton, settingsLayout, settingsTint, smoothCorners, 
 import { useMaterialTheme } from "../ui/materialTheme";
 import { materialShape, materialSize, materialType } from "../ui/materialTokens";
 import { MaterialSettingsLeading } from "./MaterialSettingsKit";
-import { Divider, Group, IconTile, ToggleRow } from "./SettingsKit";
-import { AllowedSites, SiteSettingsGroups } from "./SitePages";
+import { Divider, Group, IconTile, NavRow, ToggleRow } from "./SettingsKit";
+import { ALL_SITE_SETTINGS, AllowedSites } from "./SitePages";
 import { siteOrigin } from "../../lib/siteOrigin";
 
 export const THIS_SITE_FALLBACK = "This Site";
@@ -50,7 +50,9 @@ export function ThisSiteSections() {
     <>
       <ThisSiteGroup />
       {isPrivate || !site.origin ? null : <AllowedSites origin={site.origin} />}
-      <SiteSettingsGroups openRoute={openSiteSettingsRoute} besideSite />
+      <Group footer={ALL_SITE_SETTINGS.footer}>
+        <NavRow title={ALL_SITE_SETTINGS.title} icon="gearshape" tint={settingsTint.neutral} onPress={openSiteSettingsPage} />
+      </Group>
     </>
   );
 }

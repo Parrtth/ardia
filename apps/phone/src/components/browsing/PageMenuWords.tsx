@@ -87,7 +87,7 @@ export function PageMenuWords({ tabId, model, onTranslate, nativeControls = fals
     { icon: iconRoles.share, label: actionWords.share, enabled: model.tiles, onPress: shareCurrentPage },
   ];
   const { columns, measure } = useActionColumns(actions.map((action) => action.label));
-  const square = columns === actions.length;
+  const compact = columns === actions.length;
   const summarizes = offersSummary;
   const sends = model.isWebPage && devices.length > 0;
   const blocks = model.pageRows;
@@ -109,7 +109,7 @@ export function PageMenuWords({ tabId, model, onTranslate, nativeControls = fals
         {inRows(actions, columns).map((row, index) => (
           <View key={index} testID="pageMenuActionRow" style={styles.actions}>
             {row.map((action) => (
-              <ActionTile key={action.label} {...action} square={square} large={large} />
+              <ActionTile key={action.label} {...action} compact={compact} large={large} />
             ))}
           </View>
         ))}
@@ -204,13 +204,13 @@ function BarButton({ icon, label, enabled, onPress }: { icon: SymbolName; label:
   );
 }
 
-function ActionTile({ icon, label, enabled, square, large, onPress }: Action & { square: boolean; large: boolean }) {
+function ActionTile({ icon, label, enabled, compact, large, onPress }: Action & { compact: boolean; large: boolean }) {
   const theme = useTheme();
   const ink = usePageMenuInk();
   return (
     <View testID={`pageMenuAction:${label}`} style={styles.action}>
       <PressInPlace label={label} disabled={!enabled} onPress={onPress} grow style={styles.actionPress}>
-        <View style={[styles.tile, square ? styles.tileSquare : styles.tileLarge, { backgroundColor: ink.cell }]}>
+        <View style={[styles.tile, compact ? styles.tileCompact : styles.tileLarge, { backgroundColor: ink.cell }]}>
           <Symbol name={icon} size={pageMenuCards.tileGlyph} color={enabled ? theme.label : theme.tertiaryLabel} />
         </View>
         <Text
@@ -359,7 +359,7 @@ const styles = StyleSheet.create({
   action: { flex: 1 },
   actionPress: { gap: pageMenuCards.tileLabelGap, alignItems: "stretch" },
   tile: { borderRadius: pageMenuCards.tileRadius, ...smoothCorners, alignItems: "center", justifyContent: "center" },
-  tileSquare: { aspectRatio: 1 },
+  tileCompact: { height: pageMenuCards.tileHeight },
   tileLarge: { minHeight: pageMenuCards.largeTextTileHeight },
   medium: { fontWeight: "500" },
   group: { borderRadius: pageMenuCards.groupRadius, ...smoothCorners, overflow: "hidden" },
