@@ -5,7 +5,7 @@
 //! the lock and would otherwise fail for as long as it blocks.
 
 use super::{MacWindowState, renderer::Renderer};
-use objc2::{Message, class, msg_send, rc::Retained, runtime::ProtocolObject};
+use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_quartz_core::CAMetalDrawable;
 use parking_lot::Mutex;
 
@@ -75,26 +75,6 @@ pub(super) fn draw_into(renderer: &mut Renderer, drawable: Drawable, scene: &gpu
     renderer.set_frame_drawable(None);
     renderer.set_display_link_attached(false);
     drew
-}
-
-/// Runs `f` in an explicit Core Animation transaction, so that a drawable
-/// presented with the transaction and the layer changes made after it reach
-/// the display together.
-pub(super) fn in_transaction<R>(f: impl FnOnce() -> R) -> R {
-    unsafe {
-        let _: () = msg_send![class!(CATransaction), begin];
-    }
-    let result = f();
-    unsafe {
-        let _: () = msg_send![class!(CATransaction), commit];
-    }
-    result
-}
-
-pub(super) fn flush_transaction() {
-    unsafe {
-        let _: () = msg_send![class!(CATransaction), flush];
-    }
 }
 
 #[cfg(test)]

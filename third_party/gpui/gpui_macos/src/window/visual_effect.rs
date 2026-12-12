@@ -515,22 +515,10 @@ impl EffectHost {
         let views = self.views.sync(&wanted, &mut ops);
         let mut seen: Vec<*const NSView> = Vec::new();
         for view in &ops.changed {
-            if crate::main_thread_marker().is_none()
-                || view.window().is_none()
-                || layout_writes::in_layout_callback()
-            {
-                continue;
-            }
             let ptr = Retained::as_ptr(view);
             if !seen.contains(&ptr) {
                 seen.push(ptr);
-                view.layoutSubtreeIfNeeded();
-                let layer: Option<Retained<AnyObject>> = unsafe { msg_send![&**view, layer] };
-                if let Some(layer) = layer {
-                    unsafe {
-                        let _: () = msg_send![&*layer, layoutIfNeeded];
-                    }
-                }
+                layout_writes::layout_subtree(view, &[view]);
             }
         }
         layout

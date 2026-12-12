@@ -8,7 +8,9 @@
 //! the gesture and its momentum end. `ARDIA_GPUI_GESTURE_PRESENT=0` turns this
 //! off.
 
-use super::{FrameSource, MacWindowState, frame_drawable, native_views, record_latency_input};
+use super::{
+    FrameSource, MacWindowState, frame_drawable, layout_writes, native_views, record_latency_input,
+};
 use crate::{GesturePhase, GestureTransition, MetalFrames};
 use gpui::{
     DispatchEventResult, FrameRequestSource, PlatformFrameSignal, PlatformInput,
@@ -96,7 +98,7 @@ pub(super) fn present_if_due(
             return;
         }
     }
-    if metal_frames.gesture_frame_due() {
+    if !layout_writes::in_layout_or_display_callback() && metal_frames.gesture_frame_due() {
         draw(window_state, metal_frames);
     }
     schedule_tick(window_state, metal_frames);
@@ -159,6 +161,7 @@ fn draw(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
         lock.request_frame_callback = Some(callback);
         return;
     }
+    let requested = lock.commit_request.take();
     metal_frames.begin_gesture_frame(&drawable);
     lock.frame_drawable_discarded = false;
     lock.in_frame_callback = true;
@@ -166,14 +169,12 @@ fn draw(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
     lock.renderer.set_display_link_attached(true);
     lock.renderer.set_frame_drawable(Some(drawable));
     drop(lock);
-    frame_drawable::in_transaction(|| {
-        callback(RequestFrameOptions {
-            signal_at,
-            signal_source: FrameRequestSource::NativeCallback,
-            ..Default::default()
-        })
+    callback(RequestFrameOptions {
+        signal_at,
+        require_presentation: requested,
+        signal_source: FrameRequestSource::NativeCallback,
+        ..Default::default()
     });
-    frame_drawable::flush_transaction();
     let mut lock = window_state.lock();
     lock.in_frame_callback = false;
     if lock.deferred_presents.is_empty() {
@@ -206,6 +207,7 @@ pub(super) fn schedule_tick(window_state: &Rc<Mutex<MacWindowState>>, metal_fram
     foreground_executor
         .spawn(async move {
             background_executor.timer(delay).await;
+            layout_writes::after_callbacks().await;
             if let Some(window_state) = window_state.upgrade() {
                 tick(&window_state);
             }
@@ -228,7 +230,6 @@ fn tick(window_state: &Rc<Mutex<MacWindowState>>) {
     };
     metal_frames.gesture_tick_fired();
     if metal_frames.gesture_tick() == GestureTransition::Exit {
-        frame_drawable::flush_transaction();
         let mut lock = window_state.lock();
         metal_frames.exit_gesture_mode(&mut lock.renderer);
         lock.start_display_link(window_state);

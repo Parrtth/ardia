@@ -2,7 +2,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 pub(super) struct CommitRequest {
-    requested: bool,
+    require_presentation: bool,
+    pending: bool,
     observing: bool,
     yield_until: Option<Instant>,
 }
@@ -11,29 +12,35 @@ pub(super) struct CommitRequest {
 pub(super) enum BeforeWaiting {
     Idle,
     Commit,
+    AfterCallback,
     YieldFor(Duration),
 }
 
 impl CommitRequest {
     #[cfg(test)]
     pub(super) fn requested(&self) -> bool {
-        self.requested
+        self.require_presentation
     }
 
     pub(super) fn request(&mut self) -> bool {
-        self.requested = true;
+        self.require_presentation = true;
+        self.display()
+    }
+
+    pub(super) fn display(&mut self) -> bool {
+        self.pending = true;
         !std::mem::replace(&mut self.observing, true)
     }
 
     pub(super) fn yield_until(&mut self, until: Instant) {
-        if self.requested {
+        if self.require_presentation {
             self.yield_until = Some(until);
         }
     }
 
     pub(super) fn take(&mut self) -> bool {
-        let requested = std::mem::take(&mut self.requested);
-        if requested {
+        let requested = std::mem::take(&mut self.require_presentation);
+        if std::mem::take(&mut self.pending) {
             self.observing = false;
             self.yield_until = None;
         }
@@ -41,10 +48,13 @@ impl CommitRequest {
     }
 
     pub(super) fn before_waiting(&mut self, closed: bool, now: Instant) -> BeforeWaiting {
-        if closed || !self.requested {
+        if closed || !self.pending {
             self.observing = false;
             self.yield_until = None;
             return BeforeWaiting::Idle;
+        }
+        if super::layout_writes::in_layout_or_display_callback() {
+            return BeforeWaiting::AfterCallback;
         }
         match self.yield_until {
             Some(until) if until > now => BeforeWaiting::YieldFor(until - now),
@@ -56,9 +66,9 @@ impl CommitRequest {
         }
     }
 
-    pub(super) fn observer_failed(&mut self, closed: bool) -> bool {
+    pub(super) fn observer_failed(&mut self) -> bool {
         self.observing = false;
-        !closed && self.requested
+        self.pending
     }
 }
 
@@ -67,6 +77,42 @@ mod tests {
     use super::*;
 
     const YIELD: Duration = Duration::from_millis(7);
+
+    #[test]
+    fn a_nested_run_loop_cannot_commit_during_layout_or_display() {
+        use crate::window::layout_writes::{enter_display_callback, enter_layout_callback};
+
+        let mut commit = CommitRequest::default();
+        let now = Instant::now();
+        assert!(commit.request());
+        let layout = enter_layout_callback();
+        let display = enter_display_callback();
+        assert_ne!(commit.before_waiting(false, now), BeforeWaiting::Commit);
+        drop(display);
+        assert_ne!(commit.before_waiting(false, now), BeforeWaiting::Commit);
+        drop(layout);
+        let display = enter_display_callback();
+        assert_ne!(commit.before_waiting(false, now), BeforeWaiting::Commit);
+        drop(display);
+        assert!(!commit.request());
+        assert_eq!(commit.before_waiting(false, now), BeforeWaiting::Commit);
+        assert!(commit.take());
+    }
+
+    #[test]
+    fn display_notifications_coalesce_without_forcing_or_losing_a_requested_present() {
+        let mut commit = CommitRequest::default();
+        let now = Instant::now();
+        assert!(commit.display());
+        assert!(!commit.display());
+        assert_eq!(commit.before_waiting(false, now), BeforeWaiting::Commit);
+        assert!(!commit.take());
+        assert!(commit.display());
+        assert!(!commit.request());
+        assert!(!commit.display());
+        assert!(commit.take());
+        assert_eq!(commit.before_waiting(false, now), BeforeWaiting::Idle);
+    }
 
     #[test]
     fn a_wake_without_a_pending_draw_leaves_no_deadline_for_a_later_draw() {
@@ -140,7 +186,6 @@ mod tests {
         assert!(commit.request());
         assert_eq!(commit.before_waiting(true, now), BeforeWaiting::Idle);
         assert!(commit.request());
-        assert!(!commit.observer_failed(true));
-        assert!(commit.observer_failed(false));
+        assert!(commit.observer_failed());
     }
 }

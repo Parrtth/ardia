@@ -61,6 +61,20 @@ const production = (text) => {
   return kept + code.slice(from);
 };
 
+test("macOS frames leave the display cycle to AppKit and use guarded subtree layout", () => {
+  const dir = "third_party/gpui/gpui_macos/src";
+  for (const path of rust(dir)) {
+    const code = maskLiterals(production(read(path)));
+    assert.doesNotMatch(code, /\bCATransaction\s*(?:::\s*|\)\s*,\s*)flush\b/, path);
+    if (path.startsWith(`${dir}/window`)) {
+      assert.doesNotMatch(code, /\bCATransaction\s*(?:::\s*|\)\s*,\s*)commit\b/, path);
+    }
+    if (path !== `${dir}/window/layout_writes.rs`) {
+      assert.doesNotMatch(code, /\blayoutSubtreeIfNeeded\b/, path);
+    }
+  }
+});
+
 const settingsTargets = () => {
   const rows = read(`${ui}/settings/rows.rs`);
   const detail = read(`${ui}/settings/destination.rs`);

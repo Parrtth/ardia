@@ -416,12 +416,9 @@ impl Placement {
         };
         let current: LayerTransform = unsafe { msg_send![layer, sublayerTransform] };
         if current != wanted {
-            unsafe {
-                let _: () = msg_send![class!(CATransaction), begin];
-                let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
+            with_disabled_actions(|| unsafe {
                 let _: () = msg_send![layer, setSublayerTransform: wanted];
-                let _: () = msg_send![class!(CATransaction), commit];
-            }
+            });
         }
     }
 }
@@ -1229,7 +1226,7 @@ pub(super) fn wake_behind(
     id: NativeViewId,
     behind: NativeViewId,
 ) -> bool {
-    if id == behind {
+    if id == behind || layout_writes::in_layout_or_display_callback() {
         return false;
     }
     let prepared = {
@@ -1923,6 +1920,14 @@ pub(super) fn set_corner_radius(
     id: NativeViewId,
     radii: gpui::Corners<Pixels>,
 ) {
+    update_corner_radius(window_state, id, Some(radii));
+}
+
+fn update_corner_radius(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    id: NativeViewId,
+    radii: Option<gpui::Corners<Pixels>>,
+) {
     let change = {
         let mut lock = window_state.lock();
         let Some(attached) = lock
@@ -1933,13 +1938,22 @@ pub(super) fn set_corner_radius(
         else {
             return;
         };
-        attached.corner_radii = [
-            radii.top_left,
-            radii.top_right,
-            radii.bottom_right,
-            radii.bottom_left,
-        ]
-        .map(|radius| radius.to_f64().max(0.));
+        if let Some(radii) = radii {
+            attached.corner_radii = [
+                radii.top_left,
+                radii.top_right,
+                radii.bottom_right,
+                radii.bottom_left,
+            ]
+            .map(|radius| radius.to_f64().max(0.));
+        }
+        if layout_writes::in_layout_or_display_callback() {
+            drop(lock);
+            super::after_window_callbacks(window_state, move |state| {
+                update_corner_radius(state, id, None)
+            });
+            return;
+        }
         let corners = attached.placement.map_or(CornerShape::Square, |placement| {
             CornerShape::new(&placement, attached.corner_radii)
         });

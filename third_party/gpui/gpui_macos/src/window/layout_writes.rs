@@ -9,6 +9,7 @@ use core_foundation_sys::runloop::{
     CFRunLoopActivity, CFRunLoopAddObserver, CFRunLoopGetMain, CFRunLoopObserverCreate,
     CFRunLoopObserverRef, kCFRunLoopAfterWaiting, kCFRunLoopCommonModes,
 };
+use futures::channel::oneshot;
 use ledger::Ledger;
 pub use ledger::Writer;
 use objc2::{
@@ -44,6 +45,7 @@ thread_local! {
     static BURST_OBSERVER: Cell<Option<BurstObserver>> = const { Cell::new(None) };
     static WATCHING_TURNS: Cell<Option<bool>> = const { Cell::new(None) };
     static LAYOUT_CALLBACK_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static WAITING_FOR_CALLBACKS: RefCell<Vec<oneshot::Sender<()>>> = const { RefCell::new(Vec::new()) };
     static DISPLAY_CALLBACK_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -59,6 +61,10 @@ impl CallbackGuard {
         Self { depth, nested }
     }
 
+    pub(super) fn is_nested(&self) -> bool {
+        self.nested
+    }
+
     pub(super) fn record(&self, writer: Writer, window: &NSWindow) {
         record_with_reentrant(writer, ptr::from_ref(window) as usize, self.nested);
     }
@@ -68,6 +74,11 @@ impl Drop for CallbackGuard {
     fn drop(&mut self) {
         self.depth
             .with(|depth| depth.set(depth.get().saturating_sub(1)));
+        if !in_layout_or_display_callback() {
+            for waiter in WAITING_FOR_CALLBACKS.take() {
+                let _ = waiter.send(());
+            }
+        }
     }
 }
 
@@ -79,12 +90,41 @@ pub(super) fn enter_display_callback() -> CallbackGuard {
     CallbackGuard::enter(&DISPLAY_CALLBACK_DEPTH)
 }
 
-pub(super) fn in_layout_callback() -> bool {
-    LAYOUT_CALLBACK_DEPTH.with(Cell::get) > 0
+pub(super) fn in_layout_or_display_callback() -> bool {
+    LAYOUT_CALLBACK_DEPTH.get() > 0 || DISPLAY_CALLBACK_DEPTH.get() > 0
 }
 
-fn in_layout_or_display_callback() -> bool {
-    in_layout_callback() || DISPLAY_CALLBACK_DEPTH.with(Cell::get) > 0
+pub(super) async fn after_callbacks() {
+    while in_layout_or_display_callback() {
+        let (tx, rx) = oneshot::channel();
+        WAITING_FOR_CALLBACKS.with_borrow_mut(|waiters| waiters.push(tx));
+        let _ = rx.await;
+    }
+}
+
+pub(super) fn layout_subtree(view: &NSView, layers: &[&NSView]) {
+    if main_thread_marker().is_none() || in_layout_or_display_callback() || view.window().is_none()
+    {
+        return;
+    }
+    let _guard = enter_layout_callback();
+    view.layoutSubtreeIfNeeded();
+    for &owner in layers {
+        let layer: Option<Retained<AnyObject>> = unsafe { msg_send![owner, layer] };
+        if let Some(layer) = layer {
+            let _: () = unsafe { msg_send![&*layer, layoutIfNeeded] };
+        }
+    }
+}
+
+pub(super) extern "C-unwind" fn window_layout(this: &AnyObject, _: Sel) {
+    let _guard = enter_layout_callback();
+    unsafe { msg_send![super(this, class!(NSWindow)), layoutIfNeeded] }
+}
+
+pub(super) extern "C-unwind" fn panel_layout(this: &AnyObject, _: Sel) {
+    let _guard = enter_layout_callback();
+    unsafe { msg_send![super(this, class!(NSPanel)), layoutIfNeeded] }
 }
 
 pub fn observe_layout_write_bursts(observer: Option<BurstObserver>) {
@@ -384,6 +424,23 @@ fn install_exception_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_work_waits_for_the_outermost_callback_even_if_another_pass_starts() {
+        use futures::FutureExt;
+
+        let outer = enter_layout_callback();
+        let inner = enter_display_callback();
+        let mut waiting = std::pin::pin!(after_callbacks());
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(inner);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(outer);
+        let next = enter_display_callback();
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(next);
+        assert_eq!(waiting.now_or_never(), Some(()));
+    }
 
     fn note_in_ledger_from(guard: &CallbackGuard, writer: Writer, window: usize) {
         note_in_ledger(writer, window, guard.nested);

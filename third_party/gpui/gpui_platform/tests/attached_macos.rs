@@ -8,6 +8,8 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    mod layout_cycle;
+
     use gpui::{
         BackdropAppearance, BackdropGradient, BackdropGradients, BackdropLayerSpec, Bounds,
         ContentMask, Context, DispatchEventResult, ExternalWindowHandle, HitboxId, Hsla,
@@ -88,6 +90,23 @@ mod macos {
         unsafe {
             let _: () = msg_send![app, setDelegate: &*host_delegate];
         }
+        if std::env::args().any(|arg| arg == "--layout-cycle") {
+            layout_cycle::run();
+            a11y_window_teardown_preserves_kvo_observers();
+            windows_keep_key_appearance_while_the_app_is_inactive();
+            appearance_change_defers_callback_and_coalesces_repeated_notices();
+            resize_places_traffic_lights_before_the_pass_commits();
+            traffic_lights_hold_still_while_a_sheet_is_attached();
+            a_hosted_window_dropped_during_a_sheet_gives_the_host_its_buttons_back_after_it();
+            own_window_presents_material_changes_with_the_transaction();
+            own_window_presents_native_view_motion_with_the_transaction();
+            classic_window_glass_pins_its_window_side_until_the_next_frame();
+            own_window_presents_each_layout_with_its_frame_behind_a_stalled_gpu();
+            hosted_window_presents_pinches_over_the_page_beneath_like_its_own();
+            a_deferred_gesture_frame_looks_for_the_pointer_as_it_presents();
+            println!("Resize, pinch, swipe and deferred Metal presentation passed");
+            return;
+        }
         if std::env::args().any(|arg| arg == "--fullscreen-backdrop") {
             a_native_fullscreen_window_uses_an_opaque_backdrop();
             a_hosted_window_updates_its_backdrop_on_fullscreen_notifications();
@@ -117,6 +136,7 @@ mod macos {
         }
         attached_launch_leaves_the_host_application_alone(app, &host_delegate);
         a11y_window_teardown_preserves_kvo_observers();
+        layout_cycle::run();
         appearance_change_defers_traffic_light_layout();
         appearance_change_defers_callback_and_coalesces_repeated_notices();
         resize_places_traffic_lights_before_the_pass_commits();

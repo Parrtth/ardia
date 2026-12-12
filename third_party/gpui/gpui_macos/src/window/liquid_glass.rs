@@ -21,6 +21,7 @@ use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
 use objc2_foundation::{
     NSComparisonResult, NSOperatingSystemVersion, NSPoint, NSRect, NSSize, NSString,
 };
+use objc2_quartz_core::CATransaction;
 use std::{
     cmp::Ordering,
     ffi::{CStr, c_void},
@@ -1016,7 +1017,7 @@ impl GlassHost {
             let ptr = Retained::as_ptr(&group.clip);
             if !seen_groups.contains(&ptr) {
                 seen_groups.push(ptr);
-                layout_group(group);
+                layout_writes::layout_subtree(&group.clip, &[&group.container, &group.clip]);
             }
         }
         let mut seen_standalone: Vec<*const NSView> = Vec::new();
@@ -1024,7 +1025,7 @@ impl GlassHost {
             let ptr = Retained::as_ptr(view);
             if !seen_standalone.contains(&ptr) {
                 seen_standalone.push(ptr);
-                layout_view(view);
+                layout_writes::layout_subtree(view, &[view]);
             }
         }
         let clip_views = containers
@@ -1050,37 +1051,6 @@ impl GlassHost {
             view.removeFromSuperview();
         }
     }
-}
-
-fn layout_layer(view: &NSView) {
-    if let Some(layer) = layer_of(view) {
-        unsafe {
-            let _: () = msg_send![&*layer, layoutIfNeeded];
-        }
-    }
-}
-
-fn layout_view(view: &NSView) {
-    if crate::main_thread_marker().is_none()
-        || view.window().is_none()
-        || layout_writes::in_layout_callback()
-    {
-        return;
-    }
-    view.layoutSubtreeIfNeeded();
-    layout_layer(view);
-}
-
-fn layout_group(group: &GroupView) {
-    if crate::main_thread_marker().is_none()
-        || group.clip.window().is_none()
-        || layout_writes::in_layout_callback()
-    {
-        return;
-    }
-    group.clip.layoutSubtreeIfNeeded();
-    layout_layer(&group.container);
-    layout_layer(&group.clip);
 }
 
 fn is_subview(parent: &NSView, view: &NSView) -> bool {
@@ -1709,15 +1679,19 @@ fn style_glass(view: &NSView, placement: &GlassPlacement) {
 }
 
 pub(super) fn with_disabled_actions<R>(f: impl FnOnce() -> R) -> R {
-    unsafe {
-        let _: () = msg_send![class!(CATransaction), begin];
-        let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
+    struct RestoreActions;
+
+    impl Drop for RestoreActions {
+        fn drop(&mut self) {
+            CATransaction::setDisableActions(false);
+        }
     }
-    let result = f();
-    unsafe {
-        let _: () = msg_send![class!(CATransaction), commit];
-    }
-    result
+
+    let _restore = (!CATransaction::disableActions()).then(|| {
+        CATransaction::setDisableActions(true);
+        RestoreActions
+    });
+    f()
 }
 
 #[cfg(test)]
@@ -1762,6 +1736,17 @@ mod tests {
 
     fn take_log(recorder: &Recorder) -> Vec<String> {
         recorder.log.take()
+    }
+
+    #[test]
+    fn disabling_actions_restores_the_callers_transaction_settings() {
+        let disabled = CATransaction::disableActions();
+        with_disabled_actions(|| {
+            assert!(CATransaction::disableActions());
+            with_disabled_actions(|| assert!(CATransaction::disableActions()));
+            assert!(CATransaction::disableActions());
+        });
+        assert_eq!(CATransaction::disableActions(), disabled);
     }
 
     #[test]

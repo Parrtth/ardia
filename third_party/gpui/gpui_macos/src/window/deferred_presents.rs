@@ -1,4 +1,4 @@
-use super::{FrameSource, MacWindowState, frame_drawable, gesture_present, native_views};
+use super::{FrameSource, MacWindowState, gesture_present, layout_writes, native_views};
 use crate::renderer::{DeferredPresent, DeferredPresentReady};
 use dispatch2::{
     _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
@@ -196,6 +196,10 @@ extern "C" fn present_ready_frame(context: *mut c_void) {
 }
 
 fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
+    if layout_writes::in_layout_or_display_callback() {
+        super::after_window_callbacks(window_state, present_ready);
+        return;
+    }
     let mut lock = window_state.lock();
     let Some((present, layout)) = lock.deferred_presents.take_ready() else {
         return;
@@ -204,11 +208,8 @@ fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
     let presented_with_transaction = lock.renderer.presents_with_transaction();
     lock.renderer.set_presents_with_transaction(true);
     drop(lock);
-    frame_drawable::in_transaction(|| {
-        present.present();
-        native_views::apply_layout(window_state, layout);
-    });
-    frame_drawable::flush_transaction();
+    present.present();
+    native_views::apply_layout(window_state, layout);
     let (metal_frames, in_gesture, wake_non_gesture) = {
         let mut lock = window_state.lock();
         let metal_frames = match &lock.frame_source {
@@ -225,43 +226,32 @@ fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
             && lock.unpresented_frames > 0
             && !lock.closed.load(std::sync::atomic::Ordering::Acquire)
             && !lock.keeps_drawables_parked();
-        let executor = wake_non_gesture.then(|| {
+        if wake_non_gesture {
             lock.unpresented_frames = 1;
-            lock.foreground_executor.clone()
-        });
-        if executor.is_none()
-            && !in_gesture
-            && !lock.in_frame_callback
-            && lock.deferred_presents.is_empty()
-        {
+        } else if !in_gesture && !lock.in_frame_callback && lock.deferred_presents.is_empty() {
             lock.flush_pending_traffic_light();
         }
-        (metal_frames, in_gesture, executor)
+        (metal_frames, in_gesture, wake_non_gesture)
     };
     if let (Some(metal_frames), Some(started)) = (&metal_frames, gesture_started) {
         metal_frames.record_deferred_gesture_present(started);
     }
     if in_gesture && let Some(metal_frames) = &metal_frames {
         gesture_present::present_if_due(window_state, metal_frames);
-    } else if let Some(executor) = wake_non_gesture {
-        let weak = Rc::downgrade(window_state);
-        executor
-            .spawn(async move {
-                if let Some(window_state) = weak.upgrade() {
-                    let mut lock = window_state.lock();
-                    if let Some(mut callback) = lock.request_frame_callback.take() {
-                        drop(lock);
-                        callback(gpui::RequestFrameOptions {
-                            require_presentation: true,
-                            signal_source: gpui::FrameRequestSource::NativeCallback,
-                            ..Default::default()
-                        });
-                        window_state.lock().request_frame_callback = Some(callback);
-                        native_views::check_pointer_after_frame(&window_state);
-                    }
-                }
-            })
-            .detach();
+    } else if wake_non_gesture {
+        super::after_window_callbacks(window_state, |state| {
+            let mut lock = state.lock();
+            if let Some(mut callback) = lock.request_frame_callback.take() {
+                drop(lock);
+                callback(gpui::RequestFrameOptions {
+                    require_presentation: true,
+                    signal_source: gpui::FrameRequestSource::NativeCallback,
+                    ..Default::default()
+                });
+                state.lock().request_frame_callback = Some(callback);
+                native_views::check_pointer_after_frame(state);
+            }
+        });
     }
     native_views::check_pointer_after_frame(window_state);
 }
