@@ -524,7 +524,9 @@ pub(crate) fn button_rect_in(
     footer: bool,
     compact: bool,
 ) -> Option<Rect> {
-    use crate::sidebar::header::{DOWNLOADS_SIZE, HEADER_RIGHT, footer_downloads_inset};
+    use crate::sidebar::header::{
+        DOWNLOADS_SIZE, HEADER_RIGHT, footer_downloads_inset, header_plate_height,
+    };
     let size = DOWNLOADS_SIZE;
     if let Some(strip) = layout.strip {
         let x = strip.x + strip.w - 8.0 - size;
@@ -546,11 +548,12 @@ pub(crate) fn button_rect_in(
         ));
     }
     let centre = ardia_theme::layout::lights::center(layout.frame.inset, compact)[1];
+    let height = header_plate_height(compact);
     Some(Rect::new(
         sidebar.x + sidebar.w - HEADER_RIGHT - size,
-        sidebar.y + centre - size / 2.0,
+        sidebar.y + centre - height / 2.0,
         size,
-        size,
+        height,
     ))
 }
 

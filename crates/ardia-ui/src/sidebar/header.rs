@@ -66,6 +66,15 @@ pub fn toggle_x(window_full_screen: bool) -> f32 {
 }
 pub const TOOLS_RADIUS: f32 = ardia_theme::tokens::radius::TOOLBAR;
 
+fn compact_shrink(compact: bool) -> f32 {
+    use ardia_theme::layout::toolbar;
+    toolbar::REGULAR.button - toolbar::row(compact).button
+}
+
+pub fn header_plate_height(compact: bool) -> f32 {
+    INDICATOR_HEIGHT - compact_shrink(compact)
+}
+
 pub fn footer_downloads_inset() -> f32 {
     FOOTER_BAND_BOTTOM + (sidebar::FOOTER_HEIGHT - FOOTER_BAND_BOTTOM - DOWNLOADS_SIZE) / 2.0
 }
@@ -199,7 +208,7 @@ fn nav_width(c: &Chrome) -> f32 {
     c.layout.sidebar_width - if menu_in_nav { TOOLS_PITCH } else { 0.0 }
 }
 
-fn header_menu_button(c: &Chrome, center: [f32; 2]) -> Option<AnyElement> {
+fn header_menu_button(c: &Chrome, center: [f32; 2], height: f32) -> Option<AnyElement> {
     header_menu(c).then(|| {
         crate::window::caption_buttons::HeaderMenu {
             docked: c.layout.peek.is_none(),
@@ -208,7 +217,7 @@ fn header_menu_button(c: &Chrome, center: [f32; 2]) -> Option<AnyElement> {
             look: crate::window::caption_buttons::MenuLook {
                 icon: Icon::LineThree,
                 size: TOOLS_PLATE,
-                height: TOOLS_PLATE,
+                height,
                 radius: TOOLS_RADIUS,
                 glyph: TOOLS_GLYPH,
             },
@@ -397,12 +406,17 @@ impl Element for ByFit {
     }
 }
 
-fn indicator_plate(c: &Chrome, id: &'static str, incognito: bool) -> gpui::Stateful<gpui::Div> {
+fn indicator_plate(
+    c: &Chrome,
+    id: &'static str,
+    incognito: bool,
+    height: f32,
+) -> gpui::Stateful<gpui::Div> {
     if incognito {
         return div()
             .id(id)
             .flex_none()
-            .h(px(INDICATOR_HEIGHT))
+            .h(px(height))
             .flex()
             .items_center()
             .justify_center()
@@ -414,7 +428,7 @@ fn indicator_plate(c: &Chrome, id: &'static str, incognito: bool) -> gpui::State
     }
     let emit = c.emit.clone();
     let tip = "Switch between profiles";
-    IconButton::toolbar_surface(id, tip, INDICATOR_HEIGHT, INDICATOR_RADIUS, false, c.p)
+    IconButton::toolbar_surface(id, tip, height, INDICATOR_RADIUS, false, c.p)
         .w(gpui::auto())
         .tooltip(tooltip(tip.into(), c.p))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -450,7 +464,7 @@ pub fn indicator_wanted(c: &Chrome) -> bool {
     ) || (c.window.kind != WindowKind::Incognito && c.state.profile_order.len() >= 2)
 }
 
-pub fn profile_indicator(c: &Chrome, room: f32) -> AnyElement {
+pub fn profile_indicator(c: &Chrome, room: f32, height: f32) -> AnyElement {
     let p = *c.p;
     let incognito = c.window.kind == WindowKind::Incognito;
     let wanted = indicator_wanted(c);
@@ -464,7 +478,7 @@ pub fn profile_indicator(c: &Chrome, room: f32) -> AnyElement {
         )
     };
     let color = if incognito { p.text } else { p.profile_name };
-    let named = indicator_plate(c, "profile-indicator", incognito)
+    let named = indicator_plate(c, "profile-indicator", incognito, height)
         .debug_selector(|| "profile-indicator".into())
         .max_w(px(room.max(0.0)))
         .px(px(INDICATOR_PAD))
@@ -479,7 +493,7 @@ pub fn profile_indicator(c: &Chrome, room: f32) -> AnyElement {
                 .child(name.clone()),
         )
         .into_any_element();
-    let glyph = indicator_plate(c, "profile-indicator-icon", incognito)
+    let glyph = indicator_plate(c, "profile-indicator-icon", incognito, height)
         .debug_selector(|| "profile-indicator-icon".into())
         .w(px(INDICATOR_ICON_WIDTH.min(room)))
         .child(icon(
@@ -522,7 +536,7 @@ fn toggle_downloads_panel(
     emit.send(Msg::command("downloads"), window, cx);
 }
 
-pub fn downloads_button(c: &Chrome) -> AnyElement {
+pub fn downloads_button(c: &Chrome, height: f32) -> AnyElement {
     let p = *c.p;
     let progress = c.state.downloads.active_progress();
     let open = c.window.chrome.downloads_open
@@ -536,6 +550,7 @@ pub fn downloads_button(c: &Chrome) -> AnyElement {
         open,
         &p,
     )
+    .h(px(height))
     .debug_selector(|| "downloads-button".into())
     .on_mouse_down(MouseButton::Left, {
         let window_id = c.window.id.clone();
@@ -776,9 +791,10 @@ fn header_tools(c: &Chrome, show_incognito: bool) -> Vec<AnyElement> {
     } else {
         y
     };
-    let mut out: Vec<AnyElement> = header_menu_button(c, [nav_last_center(width), menu_y])
-        .into_iter()
-        .collect();
+    let mut out: Vec<AnyElement> =
+        header_menu_button(c, [nav_last_center(width), menu_y], TOOLS_PLATE)
+            .into_iter()
+            .collect();
     if toggle {
         let toggle_place = place(at, TOOLS_PLATE);
         out.push(
@@ -920,7 +936,7 @@ pub fn header(c: &Chrome) -> AnyElement {
                         .absolute()
                         .left(px(left))
                         .top(px(arc_row_y(c) - INDICATOR_HEIGHT / 2.0))
-                        .child(profile_indicator(c, room)),
+                        .child(profile_indicator(c, room, INDICATOR_HEIGHT)),
                 )
             })
             .into_any_element();
@@ -973,13 +989,18 @@ pub fn header(c: &Chrome) -> AnyElement {
     } else {
         INDICATOR_X + overhang
     };
+    let compact = c.state.settings.compact_toolbar;
+    let plate = header_plate_height(compact);
+    let menu_plate = TOOLS_PLATE - compact_shrink(compact);
     base.pl(px(leading))
         .pr(px(HEADER_RIGHT))
-        .pt(px(lights_y(c) - INDICATOR_HEIGHT / 2.0))
+        .pt(px(lights_y(c) - plate / 2.0))
         .flex()
         .items_start()
         .when(centred, |this| this.child(div().flex_1()))
-        .when(profile_shown, |this| this.child(profile_indicator(c, room)))
+        .when(profile_shown, |this| {
+            this.child(profile_indicator(c, room, plate))
+        })
         .child(div().flex_1())
         .when_some(update, |this, update| {
             this.child(
@@ -988,7 +1009,7 @@ pub fn header(c: &Chrome) -> AnyElement {
                         this.on_mouse_down(MouseButton::Right, window_menu::control_press)
                     })
                     .flex_none()
-                    .h(px(DOWNLOADS_SIZE))
+                    .h(px(plate))
                     .flex()
                     .items_center()
                     .when(downloads_here, |this| {
@@ -997,7 +1018,9 @@ pub fn header(c: &Chrome) -> AnyElement {
                     .child(update),
             )
         })
-        .when(downloads_here, |this| this.child(downloads_button(c)))
+        .when(downloads_here, |this| {
+            this.child(downloads_button(c, plate))
+        })
         .when(header_menu(c), |this| {
             this.child(
                 div()
@@ -1005,10 +1028,11 @@ pub fn header(c: &Chrome) -> AnyElement {
                     .relative()
                     .ml(px(DOWNLOADS_GAP))
                     .w(px(TOOLS_PLATE))
-                    .h(px(DOWNLOADS_SIZE))
+                    .h(px(plate))
                     .children(header_menu_button(
                         c,
-                        [TOOLS_PLATE / 2.0, DOWNLOADS_SIZE / 2.0],
+                        [TOOLS_PLATE / 2.0, plate / 2.0],
+                        menu_plate,
                     )),
             )
         })

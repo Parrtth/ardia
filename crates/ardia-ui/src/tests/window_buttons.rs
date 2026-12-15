@@ -28,6 +28,22 @@ impl Drop for DrawnAsLinux {
     }
 }
 
+struct DrawnAs;
+
+impl DrawnAs {
+    fn on(platform: Platform) -> DrawnAs {
+        draw_as(Some(platform));
+        DrawnAs
+    }
+}
+
+impl Drop for DrawnAs {
+    fn drop(&mut self) {
+        draw_as(None);
+        crate::sidebar::motion_clock::run_freely();
+    }
+}
+
 fn set(browser: &Browser, cx: &mut TestAppContext, key: &str, value: &str) {
     browser.patch(cx, SettingsPatch::new().set(key, value));
     browser.redraw(cx);
@@ -1847,4 +1863,99 @@ fn mac_window_buttons_clear_navigation_at_each_sidebar_width_and_scale(cx: &mut 
     }
     draw_as(None);
     crate::scale::set(1.0);
+}
+
+#[gpui::test]
+fn compact_toolbar_header_plates_stay_inside_the_toolbar_row(cx: &mut TestAppContext) {
+    use ardia_theme::layout::{lights, toolbar};
+    for platform in [Platform::Mac, Platform::Linux] {
+        let _drawn = DrawnAs::on(platform);
+        let browser = two_profiles(cx, "Personal");
+        browser.new_tab(cx, "https://example.com/");
+        set(&browser, cx, "tabLayout", "sidebar");
+        set(&browser, cx, "addressBar", "toolbar");
+        add_download(&browser, cx);
+        for (compact, frame) in [(false, 9u8), (true, 9u8), (true, 0u8)] {
+            browser.act(
+                cx,
+                Action::UpdateSettings {
+                    patch: SettingsPatch::new()
+                        .set("compactToolbar", compact)
+                        .set("pageFrame", frame),
+                    from_sync: false,
+                },
+            );
+            browser.redraw(cx);
+            let case = format!("{platform:?} compact={compact} frame={frame}");
+            let layout = browser.view(cx, |view| view.layout.expect("a layout"));
+            let inset = layout.frame.inset;
+            let row = toolbar::row(compact);
+            let centre = lights::center(inset, compact)[1];
+            let plate = crate::sidebar::header::header_plate_height(compact);
+            if !compact {
+                assert_eq!(plate, crate::sidebar::header::INDICATOR_HEIGHT, "{case}");
+            }
+            let scale = crate::scale::current();
+            let header = browser
+                .bounds(cx, "sidebar-header")
+                .unwrap_or_else(|| panic!("{case}: the sidebar header is drawn"));
+            let header_top = f32::from(header.top()) / scale;
+            let profile = if browser.bounds(cx, "profile-indicator").is_some() {
+                "profile-indicator"
+            } else {
+                "profile-indicator-icon"
+            };
+            let mut plates = vec![(profile, Some(plate)), ("downloads-button", Some(plate))];
+            if platform == Platform::Linux {
+                plates.push(("app-menu", None));
+            }
+            for (selector, height) in plates {
+                let bounds = browser
+                    .bounds(cx, selector)
+                    .unwrap_or_else(|| panic!("{case}: {selector} is drawn"));
+                let top = f32::from(bounds.top()) / scale;
+                let bottom = f32::from(bounds.bottom()) / scale;
+                assert!(
+                    top >= -0.01,
+                    "{case}: {selector} {bounds:?} below the window's top"
+                );
+                let (top, bottom) = (top - header_top, bottom - header_top);
+                assert!(
+                    top >= inset - 0.01 && bottom <= inset + row.height + 0.01,
+                    "{case}: {selector} {top}..{bottom} inside the toolbar row {inset}..{}",
+                    inset + row.height
+                );
+                assert!(
+                    ((top + bottom) / 2.0 - centre).abs() < 0.01,
+                    "{case}: {selector} {top}..{bottom} centred on the lights row {centre}"
+                );
+                if let Some(height) = height {
+                    assert!(
+                        (bottom - top - height).abs() < 0.01,
+                        "{case}: {selector} is {height} pt tall, not {}",
+                        bottom - top
+                    );
+                }
+            }
+            let downloads = browser
+                .bounds(cx, "downloads-button")
+                .unwrap_or_else(|| panic!("{case}: downloads are drawn"));
+            let anchor = crate::popovers::downloads::button_rect_in(&layout, false, compact)
+                .unwrap_or_else(|| panic!("{case}: the popover has an anchor"));
+            let drawn = [
+                f32::from(downloads.left()) / scale,
+                f32::from(downloads.top()) / scale,
+                f32::from(downloads.size.width) / scale,
+                f32::from(downloads.size.height) / scale,
+            ];
+            let anchored = [anchor.x, anchor.y, anchor.w, anchor.h];
+            assert!(
+                drawn
+                    .iter()
+                    .zip(anchored)
+                    .all(|(a, b)| (a - b).abs() < 0.01),
+                "{case}: the popover anchor {anchored:?} sits on the drawn button {drawn:?}"
+            );
+        }
+    }
 }
