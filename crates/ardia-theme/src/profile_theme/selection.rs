@@ -7,8 +7,21 @@ pub(super) fn tab_selected(dark: bool, adaptive_ink: bool, backdrops: &[RgbaColo
     if !dark {
         return visible_selection(tokens::ARC_SELECTED_FILL_LIGHT, RgbaColor::BLACK, backdrops);
     }
-    let fill = tokens::ARC_SELECTED_FILL_DARK;
-    if !adaptive_ink {
+    row_fill_under_ink(
+        tokens::ARC_SELECTED_FILL_DARK,
+        dark,
+        adaptive_ink,
+        backdrops,
+    )
+}
+
+pub(super) fn row_fill_under_ink(
+    fill: RgbaColor,
+    dark: bool,
+    adaptive_ink: bool,
+    backdrops: &[RgbaColor],
+) -> RgbaColor {
+    if !dark || !adaptive_ink {
         return fill;
     }
     let ink = ink_at_contrast(backdrops, dark, SIDEBAR_TEXT_CONTRAST);
@@ -142,6 +155,88 @@ mod tests {
                 "{rgb:x}"
             );
             assert_eq!(window.row_selected_text, RgbaColor::WHITE, "{rgb:x}");
+        }
+    }
+
+    #[test]
+    fn adaptive_dark_sidebar_keeps_white_hovered_row_ink_over_mid_gray_tints() {
+        for rgb in [
+            0x3a3a3a, 0x4c4c4c, 0x525252, 0x5a5959, 0x6a6a6a, 0x707070, 0x767676, 0x5a4a6e,
+            0x2f5a4a,
+        ] {
+            let tint = RgbaColor::hex(rgb);
+            let window = adaptive_dark_window(&[tint]);
+            for window in [window.clone(), window.high_contrast()] {
+                let sidebar = window.sidebar_ink();
+                assert!(sidebar.dark(), "{rgb:x}");
+                assert_eq!(sidebar.roles.text_primary, RgbaColor::WHITE, "{rgb:x}");
+                for fill in [sidebar.roles.tab_hover, sidebar.roles.tab_pressed] {
+                    let shown = backdrop_over(fill, tint);
+                    assert!(
+                        RgbaColor::WHITE.contrast_ratio(shown) >= SIDEBAR_TEXT_CONTRAST,
+                        "{rgb:x} {fill:?}"
+                    );
+                    assert!(
+                        selection_lightness_delta(fill, &[tint]) >= MIN_SELECTION_LIGHTNESS,
+                        "{rgb:x} {fill:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_dark_sidebar_keeps_the_stock_hover_fill_when_white_ink_reads() {
+        let stock = tokens::roles(true);
+        for rgb in [0x000000, 0x1b1b1f, 0x2a191f, 0x3a3a3a] {
+            let window = adaptive_dark_window(&[RgbaColor::hex(rgb)]);
+            assert_eq!(window.roles.tab_hover, stock.tab_hover, "{rgb:x}");
+        }
+        for rgb in [0x000000, 0x1b1b1f, 0x2a191f] {
+            let window = adaptive_dark_window(&[RgbaColor::hex(rgb)]);
+            assert_eq!(window.roles.tab_pressed, stock.tab_pressed, "{rgb:x}");
+        }
+    }
+
+    #[test]
+    fn hover_fills_stay_stock_without_adaptive_ink_or_in_light_themes() {
+        for rgb in [0x6a6a6a, 0x767676] {
+            let tint = RgbaColor::hex(rgb);
+            for (mode, adaptive_ink) in [
+                (ThemeMode::Dark, false),
+                (ThemeMode::Light, false),
+                (ThemeMode::Light, true),
+            ] {
+                let custom = Arc::new(ProfileTheme {
+                    look: ThemeLook {
+                        stops: vec![ThemeStop {
+                            color: ThemeColor::from_rgba(tint),
+                            x: 0.5,
+                            y: 0.5,
+                        }],
+                        intensity: 1.0,
+                        grain: 0.0,
+                        texture: ThemeTexture::Grain,
+                        translucency: 0.0,
+                        angle: None,
+                    },
+                    mode,
+                    dark: None,
+                });
+                let window = Theme::custom(
+                    &custom,
+                    ProfileColor::Neutral,
+                    true,
+                    LookSource::Own,
+                    adaptive_ink,
+                );
+                let stock = tokens::roles(window.dark());
+                assert_eq!(window.roles.tab_hover, stock.tab_hover, "{rgb:x} {mode:?}");
+                assert_eq!(
+                    window.roles.tab_pressed, stock.tab_pressed,
+                    "{rgb:x} {mode:?}"
+                );
+            }
         }
     }
 }

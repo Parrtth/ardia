@@ -1240,6 +1240,10 @@ impl Theme {
             ..preset.roles
         };
         look_go_button(&mut roles, &look_inks(accent, &power_up_palette));
+        roles.tab_hover =
+            selection::row_fill_under_ink(roles.tab_hover, base.dark, adaptive_ink, &window_tint);
+        roles.tab_pressed =
+            selection::row_fill_under_ink(roles.tab_pressed, base.dark, adaptive_ink, &window_tint);
         let tab_selected = selection::tab_selected(base.dark, adaptive_ink, &window_tint);
         let ink_over = |fill: RgbaColor, floor| {
             if adaptive_ink {
