@@ -1084,6 +1084,33 @@ pub fn visible_line(line: RgbaColor, ink: RgbaColor, backdrops: &[RgbaColor]) ->
     lifted(line, ink, backdrops, MAX_LINE_ALPHA)
 }
 
+fn selection_under_ink(fill: RgbaColor, ink: RgbaColor, backdrops: &[RgbaColor]) -> RgbaColor {
+    let reads = |c: RgbaColor| {
+        backdrops
+            .iter()
+            .all(|b| ink.contrast_ratio(backdrop_over(c, *b)) >= SIDEBAR_TEXT_CONTRAST)
+    };
+    if reads(fill) {
+        return fill;
+    }
+    let steps = (f64::from(fill.a) * 100.0).round() as u32;
+    let toned = (0..steps)
+        .rev()
+        .map(|step| overlay_at(fill, step))
+        .find(|c| reads(*c));
+    if let Some(toned) = toned
+        && selection_lightness_delta(toned, backdrops) >= MIN_SELECTION_LIGHTNESS
+    {
+        return toned;
+    }
+    let under = if ink.is_light() {
+        RgbaColor::BLACK
+    } else {
+        RgbaColor::WHITE
+    };
+    visible_selection(RgbaColor::TRANSPARENT, under, backdrops)
+}
+
 fn sidebar_ink_opacity(ink: RgbaColor, backdrops: &[RgbaColor], target: f32) -> RgbaColor {
     let contrast = |alpha| {
         backdrops
@@ -1226,7 +1253,13 @@ impl Theme {
         };
         let mut roles = preset.roles;
         look_go_button(&mut roles, &look_inks(accent, &power_up_palette));
-        let tab_selected = if base.dark {
+        let tab_selected = if base.dark && adaptive_ink {
+            selection_under_ink(
+                tokens::ARC_SELECTED_FILL_DARK,
+                ink_at_contrast(&window_tint, base.dark, SIDEBAR_TEXT_CONTRAST),
+                &window_tint,
+            )
+        } else if base.dark {
             tokens::ARC_SELECTED_FILL_DARK
         } else {
             visible_selection(
@@ -1983,6 +2016,67 @@ mod tests {
                 );
                 assert_eq!(fixed.sidebar_ink(), fixed);
             }
+        }
+    }
+
+    fn adaptive_dark_window(tint: RgbaColor) -> Theme {
+        let custom = Arc::new(ProfileTheme {
+            look: ThemeLook {
+                stops: vec![ThemeStop {
+                    color: ThemeColor::from_rgba(tint),
+                    x: 0.5,
+                    y: 0.5,
+                }],
+                intensity: 1.0,
+                grain: 0.0,
+                texture: ThemeTexture::Grain,
+                translucency: 0.0,
+                angle: None,
+            },
+            mode: ThemeMode::Dark,
+            dark: None,
+        });
+        Theme::custom(&custom, ProfileColor::Neutral, true, LookSource::Own, true)
+    }
+
+    #[test]
+    fn adaptive_dark_sidebar_keeps_white_selected_row_ink_over_mid_gray_tints() {
+        for rgb in [
+            0x3a3a3a, 0x4c4c4c, 0x525252, 0x5a5959, 0x6a6a6a, 0x767676, 0x5a4a6e, 0x2f5a4a,
+        ] {
+            let tint = RgbaColor::hex(rgb);
+            let window = adaptive_dark_window(tint);
+            assert_eq!(window.window_tint, [tint; 2]);
+            for window in [window.clone(), window.high_contrast()] {
+                let sidebar = window.sidebar_ink();
+                assert!(sidebar.dark(), "{rgb:x}");
+                assert_eq!(sidebar.roles.text_primary, RgbaColor::WHITE, "{rgb:x}");
+                assert_eq!(sidebar.row_selected_text, RgbaColor::WHITE, "{rgb:x}");
+                let fill = sidebar.roles.tab_selected;
+                let shown = backdrop_over(fill, tint);
+                assert!(
+                    sidebar.row_selected_text.contrast_ratio(shown) >= SIDEBAR_TEXT_CONTRAST,
+                    "{rgb:x} {fill:?}"
+                );
+                assert!(
+                    selection_lightness_delta(fill, &[tint]) >= MIN_SELECTION_LIGHTNESS,
+                    "{rgb:x} {fill:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_dark_sidebar_keeps_the_stock_selected_fill_when_white_ink_reads() {
+        for rgb in [0x000000, 0x1b1b1f, 0x2a191f] {
+            let tint = RgbaColor::hex(rgb);
+            let window = adaptive_dark_window(tint);
+            assert_eq!(
+                window.roles.tab_selected,
+                tokens::ARC_SELECTED_FILL_DARK,
+                "{rgb:x}"
+            );
+            assert_eq!(window.row_selected_text, RgbaColor::WHITE, "{rgb:x}");
         }
     }
 
