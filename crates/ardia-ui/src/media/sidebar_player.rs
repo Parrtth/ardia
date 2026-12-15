@@ -15,6 +15,7 @@ use gpui::{
 
 use crate::HostCommand;
 use crate::icon_picker::symbols::{SymbolWeight, symbol};
+use crate::look::Palette;
 use crate::media::compact::{
     self, CONCEAL_MS, Card, Fade, Holds, REVEAL_MS, session_artist, session_title,
 };
@@ -393,21 +394,18 @@ pub fn player_height(c: &Chrome, profile: &ProfileId, docked: bool) -> f32 {
     }
 }
 
-fn group_fill(dark: bool, emphasized: bool) -> Hsla {
-    match (dark, emphasized) {
-        (true, false) => Hsla::white().opacity(0.1),
-        (true, true) => Hsla::white().opacity(0.12),
-        (false, false) => Hsla::black().opacity(0.05),
-        (false, true) => Hsla::black().opacity(0.07),
-    }
-}
+const LIT_FILL_LIFT: f32 = 0.02;
 
-fn group_stroke(dark: bool) -> Hsla {
-    if dark {
-        Hsla::white().opacity(0.1)
+fn classic_box(p: &Palette, lit: bool) -> (Hsla, Hsla) {
+    let fill = if lit {
+        Hsla {
+            a: (p.group_box.a + LIT_FILL_LIFT).min(1.0),
+            ..p.group_box
+        }
     } else {
-        Hsla::black().opacity(0.1)
-    }
+        p.group_box
+    };
+    (fill, p.group_stroke)
 }
 
 fn surface(c: &Chrome, corner: f32, lit: bool) -> AnyElement {
@@ -424,13 +422,14 @@ fn surface(c: &Chrome, corner: f32, lit: bool) -> AnyElement {
         )
         .into_any_element()
     } else {
+        let (fill, stroke) = classic_box(c.p, lit);
         div()
             .absolute()
             .inset_0()
             .rounded(px(corner))
-            .bg(group_fill(c.p.dark, lit))
+            .bg(fill)
             .border(px(0.5))
-            .border_color(group_stroke(c.p.dark))
+            .border_color(stroke)
             .into_any_element()
     }
 }
@@ -1049,5 +1048,79 @@ mod tests {
         m.step(true, t0 + Duration::from_millis(400));
         m.step(false, t0 + Duration::from_millis(500));
         assert!(m.expanded());
+    }
+
+    fn stock_look(appearance: gpui::WindowAppearance) -> crate::look::Look {
+        use ardia_state::BrowserState;
+        use ardia_state::persistence::session::{LoadOptions, SessionData};
+        let state = BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 0);
+        crate::look::Look::new(&state, "missing", appearance)
+    }
+
+    fn same_ink(a: Hsla, b: Hsla) -> bool {
+        let (a, b) = (gpui::Rgba::from(a), gpui::Rgba::from(b));
+        [(a.r, b.r), (a.g, b.g), (a.b, b.b), (a.a, b.a)]
+            .iter()
+            .all(|(x, y)| (x - y).abs() < 1e-5)
+    }
+
+    #[test]
+    fn without_a_theme_file_the_classic_player_box_keeps_its_stock_colours() {
+        let _theme = ardia_theme::theme_file::base_theme_here(None);
+        let stock = [
+            (
+                gpui::WindowAppearance::Dark,
+                [
+                    Hsla::white().opacity(0.1),
+                    Hsla::white().opacity(0.12),
+                    Hsla::white().opacity(0.1),
+                ],
+            ),
+            (
+                gpui::WindowAppearance::Light,
+                [
+                    Hsla::black().opacity(0.05),
+                    Hsla::black().opacity(0.07),
+                    Hsla::black().opacity(0.1),
+                ],
+            ),
+        ];
+        for (appearance, [rest, lit, stroke]) in stock {
+            let p = stock_look(appearance).p;
+            let ((rest_fill, rest_stroke), (lit_fill, lit_stroke)) =
+                (classic_box(&p, false), classic_box(&p, true));
+            for (painted, expected) in [
+                (rest_fill, rest),
+                (lit_fill, lit),
+                (rest_stroke, stroke),
+                (lit_stroke, stroke),
+            ] {
+                assert!(
+                    same_ink(painted, expected),
+                    "{appearance:?}: {painted:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_classic_player_box_follows_the_palettes_neutral_group_roles() {
+        let _theme = ardia_theme::theme_file::base_theme_here(None);
+        for appearance in [gpui::WindowAppearance::Dark, gpui::WindowAppearance::Light] {
+            let mut p = stock_look(appearance).p;
+            p.group_box = gpui::hsla(0.4, 0.45, 0.3, 0.4);
+            p.group_stroke = gpui::hsla(0.4, 0.45, 0.3, 1.0);
+            let ((rest_fill, rest_stroke), (lit_fill, lit_stroke)) =
+                (classic_box(&p, false), classic_box(&p, true));
+            assert!(same_ink(rest_fill, p.group_box), "{appearance:?}");
+            assert!(
+                same_ink(lit_fill, gpui::hsla(0.4, 0.45, 0.3, 0.42)),
+                "{appearance:?}"
+            );
+            assert!(
+                same_ink(rest_stroke, p.group_stroke) && same_ink(lit_stroke, p.group_stroke),
+                "{appearance:?}"
+            );
+        }
     }
 }
