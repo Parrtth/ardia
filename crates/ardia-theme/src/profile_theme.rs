@@ -1093,14 +1093,13 @@ fn selection_under_ink(fill: RgbaColor, ink: RgbaColor, backdrops: &[RgbaColor])
     if reads(fill) {
         return fill;
     }
-    let steps = (f64::from(fill.a) * 100.0).round() as u32;
-    let toned = (0..steps)
+    let visible = |c| selection_lightness_delta(c, backdrops) >= MIN_SELECTION_LIGHTNESS;
+    let steps = |alpha| (f64::from(alpha) * 100.0).round() as u32;
+    let toned = (0..steps(fill.a))
         .rev()
         .map(|step| overlay_at(fill, step))
         .find(|c| reads(*c));
-    if let Some(toned) = toned
-        && selection_lightness_delta(toned, backdrops) >= MIN_SELECTION_LIGHTNESS
-    {
+    if let Some(toned) = toned.filter(|c| visible(*c)) {
         return toned;
     }
     let under = if ink.is_light() {
@@ -1108,7 +1107,14 @@ fn selection_under_ink(fill: RgbaColor, ink: RgbaColor, backdrops: &[RgbaColor])
     } else {
         RgbaColor::WHITE
     };
-    visible_selection(RgbaColor::TRANSPARENT, under, backdrops)
+    if let Some(fallback) = (1..=steps(MAX_FALLBACK_ALPHA))
+        .map(|step| overlay_at(under, step))
+        .find(|c| reads(*c) && visible(*c))
+    {
+        return fallback;
+    }
+    let fallback = visible_selection(fill, under, backdrops);
+    if visible(fallback) { fallback } else { fill }
 }
 
 fn sidebar_ink_opacity(ink: RgbaColor, backdrops: &[RgbaColor], target: f32) -> RgbaColor {
@@ -2019,19 +2025,22 @@ mod tests {
         }
     }
 
-    fn adaptive_dark_window(tint: RgbaColor) -> Theme {
+    fn adaptive_dark_window(tints: &[RgbaColor]) -> Theme {
         let custom = Arc::new(ProfileTheme {
             look: ThemeLook {
-                stops: vec![ThemeStop {
-                    color: ThemeColor::from_rgba(tint),
-                    x: 0.5,
-                    y: 0.5,
-                }],
+                stops: tints
+                    .iter()
+                    .map(|tint| ThemeStop {
+                        color: ThemeColor::from_rgba(*tint),
+                        x: 0.5,
+                        y: 0.5,
+                    })
+                    .collect(),
                 intensity: 1.0,
                 grain: 0.0,
                 texture: ThemeTexture::Grain,
                 translucency: 0.0,
-                angle: None,
+                angle: Some(315.0),
             },
             mode: ThemeMode::Dark,
             dark: None,
@@ -2045,7 +2054,7 @@ mod tests {
             0x3a3a3a, 0x4c4c4c, 0x525252, 0x5a5959, 0x6a6a6a, 0x767676, 0x5a4a6e, 0x2f5a4a,
         ] {
             let tint = RgbaColor::hex(rgb);
-            let window = adaptive_dark_window(tint);
+            let window = adaptive_dark_window(&[tint]);
             assert_eq!(window.window_tint, [tint; 2]);
             for window in [window.clone(), window.high_contrast()] {
                 let sidebar = window.sidebar_ink();
@@ -2067,10 +2076,39 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_dark_sidebar_checks_contrast_and_visibility_across_gradient_stops() {
+        for (stops, ink) in [
+            ([0x4b4b4b, 0x9c9c9c], RgbaColor::WHITE),
+            ([0x484848, 0xacacac], RgbaColor::BLACK),
+        ] {
+            let tints = stops.map(RgbaColor::hex);
+            let sidebar = adaptive_dark_window(&tints).sidebar_ink();
+            assert_eq!(sidebar.window_tint, [tints[1], tints[0]]);
+            assert_eq!(sidebar.roles.text_primary, ink);
+            assert_eq!(sidebar.row_selected_text, ink);
+            let fill = sidebar.roles.tab_selected;
+            for tint in tints {
+                let ratio = ink.contrast_ratio(backdrop_over(fill, tint));
+                assert!(ratio >= SIDEBAR_TEXT_CONTRAST, "{tint:?} {fill:?} {ratio}");
+            }
+            assert!(selection_lightness_delta(fill, &tints) >= MIN_SELECTION_LIGHTNESS);
+        }
+    }
+
+    #[test]
+    fn adaptive_dark_sidebar_keeps_a_visible_fill_when_black_would_disappear() {
+        for end in [0x767676, 0xb0b0b0] {
+            let tints = [RgbaColor::BLACK, RgbaColor::hex(end)];
+            let sidebar = adaptive_dark_window(&tints).sidebar_ink();
+            assert_eq!(sidebar.roles.tab_selected, tokens::ARC_SELECTED_FILL_DARK);
+        }
+    }
+
+    #[test]
     fn adaptive_dark_sidebar_keeps_the_stock_selected_fill_when_white_ink_reads() {
         for rgb in [0x000000, 0x1b1b1f, 0x2a191f] {
             let tint = RgbaColor::hex(rgb);
-            let window = adaptive_dark_window(tint);
+            let window = adaptive_dark_window(&[tint]);
             assert_eq!(
                 window.roles.tab_selected,
                 tokens::ARC_SELECTED_FILL_DARK,
