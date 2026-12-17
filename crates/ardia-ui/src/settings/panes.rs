@@ -1274,6 +1274,7 @@ fn picture_card(view: &SettingsWindowView, card: Card) -> AnyElement {
                 .overflow_hidden()
                 .flex()
                 .border(px(if selected { 2. } else { 1. }))
+                .when(!selected, |this| this.p(px(1.)))
                 .border_color(if selected {
                     p.form_accent
                 } else {
@@ -1295,19 +1296,24 @@ fn picture_card(view: &SettingsWindowView, card: Card) -> AnyElement {
                 .gap(px(space::XXS))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::XS))
+                        .relative()
+                        .text_size(px(crate::primitives::tokens::type_size::small()))
+                        .line_height(px(crate::primitives::tokens::line_height::small()))
+                        .text_color(if selected { p.text } else { p.text_secondary })
+                        .child(title)
                         .when(selected, |this| {
-                            this.child(icon(Icon::CheckCircleFill, 12., p.form_accent))
-                        })
-                        .child(
-                            div()
-                                .text_size(px(crate::primitives::tokens::type_size::small()))
-                                .line_height(px(crate::primitives::tokens::line_height::small()))
-                                .text_color(if selected { p.text } else { p.text_secondary })
-                                .child(title),
-                        ),
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right(gpui::relative(1.))
+                                    .pr(px(space::XS))
+                                    .flex()
+                                    .items_center()
+                                    .child(icon(Icon::CheckCircleFill, 12., p.form_accent)),
+                            )
+                        }),
                 )
                 .when(show_caption && !caption.is_empty(), |this| {
                     this.child(
