@@ -1,9 +1,12 @@
 use super::{IconButton, ValueHandler};
+use crate::icon_picker::symbols::SymbolWeight;
 use crate::look::Palette;
 use crate::primitives::icons::Icon;
 use crate::scale::px;
 use ardia_theme::tokens::{icon_button, space};
 use gpui::{App, IntoElement, RenderOnce, Window, div, prelude::*};
+
+const GLASS_MATCHED_GLYPH: f32 = 16.;
 
 #[derive(IntoElement)]
 pub(crate) struct NavigationCapsule {
@@ -54,6 +57,8 @@ impl RenderOnce for NavigationCapsule {
                     IconButton::new((self.id, index), glyph, &self.p)
                         .selector(selector)
                         .size(size)
+                        .glyph(GLASS_MATCHED_GLYPH)
+                        .weight(SymbolWeight::Medium)
                         .capsule()
                         .disabled(!self.enabled[index])
                         .tooltip(self.labels[index], &self.p)
