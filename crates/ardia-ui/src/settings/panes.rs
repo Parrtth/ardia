@@ -1311,19 +1311,24 @@ fn picture_card(view: &SettingsWindowView, card: Card) -> AnyElement {
                 .items_center()
                 .gap(px(space::XXS))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::XS))
+                    TextRole::Supporting
+                        .apply(div())
+                        .relative()
+                        .text_color(if selected { p.text } else { p.text_secondary })
+                        .child(title)
                         .when(selected, |this| {
-                            this.child(icon(Icon::CheckCircleFill, 12., p.form_accent))
-                        })
-                        .child(
-                            TextRole::Supporting
-                                .apply(div())
-                                .text_color(if selected { p.text } else { p.text_secondary })
-                                .child(title),
-                        ),
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right(gpui::relative(1.))
+                                    .pr(px(space::XS))
+                                    .flex()
+                                    .items_center()
+                                    .child(icon(Icon::CheckCircleFill, 12., p.form_accent)),
+                            )
+                        }),
                 )
                 .when(show_caption && !caption.is_empty(), |this| {
                     this.child(
