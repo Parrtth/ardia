@@ -239,4 +239,35 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn adaptive_dark_sidebar_keeps_hover_and_pressed_ink_readable_across_wide_gradient_stops() {
+        for stops in [
+            [0x222222, 0xcccccc],
+            [0x4b4b4b, 0x9c9c9c],
+            [0x484848, 0xacacac],
+        ] {
+            let tints = stops.map(RgbaColor::hex);
+            for window in [
+                adaptive_dark_window(&tints),
+                adaptive_dark_window(&tints).high_contrast(),
+            ] {
+                let sidebar = window.sidebar_ink();
+                let ink = sidebar.roles.text_primary;
+                for fill in [sidebar.roles.tab_hover, sidebar.roles.tab_pressed] {
+                    for tint in tints {
+                        let ratio = ink.contrast_ratio(backdrop_over(fill, tint));
+                        assert!(
+                            ratio >= SIDEBAR_TEXT_CONTRAST,
+                            "{stops:x?} {fill:?} {ratio}"
+                        );
+                    }
+                    assert!(
+                        selection_lightness_delta(fill, &tints) >= MIN_SELECTION_LIGHTNESS,
+                        "{stops:x?} {fill:?}"
+                    );
+                }
+            }
+        }
+    }
 }
