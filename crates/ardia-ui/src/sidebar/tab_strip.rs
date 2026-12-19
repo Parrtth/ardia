@@ -2890,33 +2890,39 @@ pub fn folder_members(c: &Chrome, folder: &str) -> Vec<Arc<Tab>> {
         .collect()
 }
 
-fn strip_mosaic(c: &Chrome, members: &[Arc<Tab>]) -> AnyElement {
+fn mosaic_of<T>(members: &[T], icon: impl Fn(&T) -> gpui::Div) -> AnyElement {
+    let rows = crate::sidebar::folders::mosaic_rows(members);
     let side = STRIP_MOSAIC_PAD * 2.0 + STRIP_MOSAIC_CELL * 2.0 + STRIP_MOSAIC_GAP;
     div()
-        .w(px(side))
-        .h(px(side))
-        .p(px(STRIP_MOSAIC_PAD))
+        .size(px(side))
         .flex()
-        .flex_wrap()
-        .content_center()
+        .flex_col()
+        .items_center()
         .justify_center()
         .gap(px(STRIP_MOSAIC_GAP))
-        .children(members.iter().take(4).map(|tab| {
-            div()
-                .flex_none()
-                .size(px(STRIP_MOSAIC_CELL))
-                .debug_selector({
-                    let id = tab.id.clone();
-                    move || format!("strip-mosaic-icon:{}", id.as_str())
-                })
-                .child(crate::sidebar::member_icon::member_icon(
-                    c,
-                    tab,
-                    row_look::row_marks(c.state, tab),
-                    STRIP_MOSAIC_CELL,
-                ))
+        .children(rows.into_iter().map(|row| {
+            div().flex().flex_none().gap(px(STRIP_MOSAIC_GAP)).children(
+                row.iter()
+                    .map(|member| icon(member).flex_none().size(px(STRIP_MOSAIC_CELL))),
+            )
         }))
         .into_any_element()
+}
+
+fn strip_mosaic(c: &Chrome, members: &[Arc<Tab>]) -> AnyElement {
+    mosaic_of(members, |tab| {
+        div()
+            .debug_selector({
+                let id = tab.id.clone();
+                move || format!("strip-mosaic-icon:{}", id.as_str())
+            })
+            .child(crate::sidebar::member_icon::member_icon(
+                c,
+                tab,
+                row_look::row_marks(c.state, tab),
+                STRIP_MOSAIC_CELL,
+            ))
+    })
 }
 
 #[derive(Clone)]
@@ -2938,7 +2944,9 @@ impl Render for FolderCellDrag {
             .flex()
             .items_center()
             .justify_center()
-            .child(mosaic_of(&self.favicons, &p))
+            .child(mosaic_of(&self.favicons, |favicon| {
+                div().child(render_favicon(favicon, STRIP_MOSAIC_CELL, &p))
+            }))
     }
 }
 
@@ -2965,29 +2973,6 @@ fn folder_cell_drop(
     move |_, window, cx| {
         dock_commit(&key, &emit, window, cx);
     }
-}
-
-fn mosaic_of(
-    favicons: &[crate::primitives::favicon::Favicon],
-    p: &crate::look::Palette,
-) -> AnyElement {
-    let side = STRIP_MOSAIC_PAD * 2.0 + STRIP_MOSAIC_CELL * 2.0 + STRIP_MOSAIC_GAP;
-    div()
-        .w(px(side))
-        .h(px(side))
-        .p(px(STRIP_MOSAIC_PAD))
-        .flex()
-        .flex_wrap()
-        .content_center()
-        .justify_center()
-        .gap(px(STRIP_MOSAIC_GAP))
-        .children(favicons.iter().take(4).map(|favicon| {
-            div()
-                .flex_none()
-                .size(px(STRIP_MOSAIC_CELL))
-                .child(render_favicon(favicon, STRIP_MOSAIC_CELL, p))
-        }))
-        .into_any_element()
 }
 
 fn dock_folder_cell(

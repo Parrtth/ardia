@@ -1,5 +1,5 @@
 use ardia_state::TabId;
-use ardia_state::model::TabPin;
+use ardia_state::model::{TabPin, TileFolder};
 use ardia_state::settings::SettingsPatch;
 use ardia_theme::layout::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebar};
 use gpui::{
@@ -7,7 +7,7 @@ use gpui::{
     size,
 };
 
-use super::support::{Browser, SteppedClock, tab_selector as selector};
+use super::support::{Browser, SteppedClock, tab_selector as selector, top_strip};
 use crate::msg::Msg;
 use crate::sidebar::drag::{TilePart, tile_part, tile_slot, with_drag};
 use crate::sidebar::pinned_grid::{DeviceScale, fitted_grid, pin_grid};
@@ -173,6 +173,57 @@ fn two_top_apps_fit_a_168pt_sidebar_at_85_percent_on_a_3x_display(cx: &mut TestA
     let (browser, tiles) = top_apps_at(cx, 0.85, 3.0, 2);
     let misplaced = misplaced_widths(&browser, cx, &tiles, [168.0].into_iter());
     assert!(misplaced.is_empty(), "{}", misplaced.join("\n"));
+}
+
+#[gpui::test]
+fn horizontal_folder_grid_keeps_two_rows_at_every_interface_scale(cx: &mut TestAppContext) {
+    let _reset = ScaleReset;
+    let _clock = SteppedClock::start();
+    let browser = top_strip(cx);
+    let outside = browser.active();
+    let tabs = ["one", "two", "three", "four"]
+        .map(|name| browser.new_tab(cx, &format!("https://{name}.test/")));
+    browser.pin_tabs(
+        cx,
+        tabs.to_vec(),
+        Some(TabPin::Tile {
+            folder: Some(TileFolder {
+                id: "grid".into(),
+                name: "Grid".into(),
+                renamed_at: None,
+            }),
+        }),
+    );
+    browser.activate_tab(cx, &outside);
+    browser.settle_rows(cx);
+    let icons = tabs
+        .each_ref()
+        .map(|tab| selector("strip-mosaic-icon", tab));
+    let mut misplaced = Vec::new();
+    for backing in [1.0, 2.0, 3.0] {
+        browser.visual(cx).simulate_scale_factor_change(backing);
+        cx.run_until_parked();
+        for percent in (80..=150).step_by(5) {
+            browser.patch(
+                cx,
+                SettingsPatch::new().set("interfaceScale", f64::from(percent) / 100.0),
+            );
+            let [a, b, c, d] = icons.map(|icon| browser.drawn(cx, icon));
+            if !(a.top() == b.top()
+                && c.top() == d.top()
+                && a.left() == c.left()
+                && b.left() == d.left()
+                && a.right() < b.left()
+                && a.bottom() < c.top())
+            {
+                misplaced.push((backing, percent, [a, b, c, d]));
+            }
+        }
+    }
+    assert!(
+        misplaced.is_empty(),
+        "misplaced folder icons: {misplaced:?}"
+    );
 }
 
 fn drawn_scale(backing: f32) -> DeviceScale {
