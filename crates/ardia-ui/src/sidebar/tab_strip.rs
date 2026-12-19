@@ -1668,7 +1668,7 @@ fn native_tab_chip(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
         .into_any_element()
 }
 
-fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
+fn split_chip(c: &Chrome, tabs: &[TabId], width: f32, ctx: &StripCtx) -> AnyElement {
     let focused = tabs.iter().find(|t| c.is_active(t)).cloned();
     let active = focused.is_some();
     let surface = c.surface();
@@ -1692,13 +1692,19 @@ fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
         None => tabs.iter().take(2).cloned().collect(),
     };
     let count = visible.len();
-    let compact = width < TITLE_MIN_CHIP * count as f32;
+    let equal_width = width / count.max(1) as f32;
     let parts: Vec<AnyElement> = visible
         .iter()
         .enumerate()
         .filter_map(|(i, id)| {
             let tab = c.state.tab(id.as_str())?;
             let is_focused = c.is_active(id);
+            let pane_width = if equal_width < TITLE_MIN_CHIP {
+                ctx.width_of(id)
+            } else {
+                equal_width
+            };
+            let compact = chip_compact(is_focused, pane_width);
             let marks = crate::sidebar::row_look::shown_marks(
                 c.state,
                 tab,
@@ -1717,8 +1723,8 @@ fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
             let (speaker_frame, sound) = chip_speaker_frame(c, tab);
             let part = div()
                 .id(row_id("strip-split-part", id.as_str()))
-                .flex_1()
-                .min_w_0()
+                .flex_none()
+                .w(px(pane_width))
                 .h_full()
                 .flex()
                 .items_center()
@@ -1797,6 +1803,7 @@ fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
             Some(slots::split_part(
                 c,
                 id,
+                pane_width,
                 press_handlers_in(c, tab, part, None, drag_payload(c, tab)).into_any_element(),
             ))
         })
@@ -1985,7 +1992,7 @@ fn member(c: &Chrome, m: &Member, ctx: &StripCtx) -> Option<AnyElement> {
         }
         Member::Split { tabs, .. } => {
             let width = split_chip_width(m, ctx);
-            Some(split_chip(c, tabs, width))
+            Some(split_chip(c, tabs, width, ctx))
         }
         Member::Folder { id, tabs } => Some(folder_member(c, id, tabs, ctx.width_of(&ctx.active))),
     }

@@ -209,6 +209,43 @@ fn a_compact_split_keeps_both_speaker_badges_clickable(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_compact_split_keeps_the_title_of_a_pane_without_a_favicon(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let (browser, tabs) = crowded_strip(cx);
+    let shown = browser.active();
+    let titled = &tabs[0];
+    let compact = &tabs[1];
+    browser.update_page(
+        cx,
+        titled,
+        PageUpdate {
+            favicon: Some(None),
+            ..Default::default()
+        },
+    );
+    browser.split_tabs(
+        cx,
+        vec![titled.clone(), compact.clone()],
+        ardia_state::model::Orientation::Horizontal,
+    );
+    browser.activate_tab(cx, &shown);
+    audible(&browser, cx, titled);
+    audible(&browser, cx, compact);
+    browser.settle_strip(cx);
+    step(&browser, cx, crate::sidebar::tab_badge_motion::BADGE_MS);
+    let title = browser.drawn(cx, selector("strip-split-title", titled));
+    assert!(title.size.width > px(0.));
+    press_twice_and_check(&browser, cx, selector("strip-mute", titled), titled, &shown);
+    press_twice_and_check(
+        &browser,
+        cx,
+        selector("strip-badge-mute", compact),
+        compact,
+        &shown,
+    );
+}
+
+#[gpui::test]
 fn a_narrow_strip_chips_speaker_badge_mutes_without_selecting(cx: &mut TestAppContext) {
     let _clock = SteppedClock::start();
     let (browser, tabs) = crowded_strip(cx);

@@ -23,7 +23,7 @@ pub(super) fn tab_chip_tucked(
         .into_any_element()
 }
 
-pub(super) fn split_part(c: &Chrome, id: &TabId, part: AnyElement) -> AnyElement {
+pub(super) fn split_part(c: &Chrome, id: &TabId, width: f32, part: AnyElement) -> AnyElement {
     let window = c.window.id.as_str();
     if !crate::chrome_slots::inspection::inspecting(SlotId::TabStripTab)
         && !shown_for(SlotId::TabStripTab, window, Some(id.as_str()))
@@ -31,8 +31,8 @@ pub(super) fn split_part(c: &Chrome, id: &TabId, part: AnyElement) -> AnyElement
         return part;
     }
     div()
-        .flex_1()
-        .min_w_0()
+        .flex_none()
+        .w(px(width))
         .h_full()
         .flex()
         .child(tab_face(c, id, part))
