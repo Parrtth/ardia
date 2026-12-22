@@ -1108,6 +1108,43 @@ fn shortcut_clear_buttons_leave_the_keys_in_place_and_uncovered(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn the_longest_shortcuts_fit_their_row_in_every_settings_window(cx: &mut TestAppContext) {
+    let fields = [
+        "shortcut:newWindow",
+        "shortcut:newTab",
+        "shortcut-mouse:newTab",
+    ];
+    let [wide, height] = crate::settings::SETTINGS_SIZE;
+    let [narrow, _] = crate::settings::SETTINGS_MIN_SIZE;
+    let widths = [wide, narrow].map(|width| {
+        let mut s = Win::settings_on(cx, "settings-pane:Shortcuts");
+        s.bind("newWindow", "⌃⌥⇧⌘⌫");
+        s.bind("newTab", "⌥⇧⌘⌦");
+        s.dispatch(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set(
+                "mouseShortcuts",
+                serde_json::json!({"newTab":["mouse:middle"]}),
+            ),
+            from_sync: false,
+        });
+        s.cx.simulate_window_resize(s.handle.into(), gpui::size(px(width), px(height)));
+        s.click("shortcuts-search");
+        s.typed("new");
+        let list = s.bounds("shortcuts-search").expect("the list's left edge");
+        let card = s.bounds("settings-card").expect("the settings card");
+        fields.map(|field| {
+            let at = s.bounds(field).expect(field);
+            assert!(
+                at.left() >= list.left() && at.right() <= card.right(),
+                "{width}: {field} {at:?} runs out of {card:?}"
+            );
+            at.size.width
+        })
+    });
+    assert_eq!(widths[0], widths[1], "the narrow window squeezes the keys");
+}
+
+#[gpui::test]
 fn shortcut_recorder_captures_keyboard_mouse_and_ignores_other_windows(cx: &mut TestAppContext) {
     fn record_new_tab(cx: &mut TestAppContext) -> Win<'_, SettingsWindowView> {
         let mut s = Win::settings_on(cx, "settings-pane:Shortcuts");
