@@ -165,6 +165,107 @@ fn double_click(browser: &Browser, cx: &mut TestAppContext, at: gpui::Point<gpui
     visual.run_until_parked();
 }
 
+fn drag_the_resize_edge(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    from: gpui::Point<gpui::Pixels>,
+    by: f32,
+) {
+    let mut visual = browser.visual(cx);
+    visual.simulate_mouse_move(from, None, gpui::Modifiers::none());
+    visual.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+    for step in [by / 2.0, by] {
+        visual.simulate_mouse_move(
+            from + point(px(step), px(0.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+    }
+    visual.simulate_mouse_up(
+        from + point(px(by), px(0.0)),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    visual.run_until_parked();
+    browser.redraw(cx);
+}
+
+fn the_resize_edge_beside_the_footer_only_resizes(
+    cx: &mut TestAppContext,
+    side: &'static str,
+    floating: bool,
+) {
+    let sharing = sharing_on(&format!("resize-edge-footer-{side}-{floating}"));
+    let browser = Browser::open(cx);
+    let _tab = browser.new_tab(cx, "https://example.com");
+    browser.create_profile(cx, "Work", None);
+    configure(&browser, cx, SettingsPatch::new().set("sidebarSide", side));
+    if floating {
+        super::sidebar_peek_holds::hide_sidebar(&browser, cx);
+        super::sidebar_peek_holds::peek_out(&browser, cx);
+    }
+    let zooms = browser.visual(cx).titlebar_double_click_counter();
+    let trailing = side == "right";
+    let inner_edge = |cx: &mut TestAppContext| {
+        let footer = browser.drawn(cx, "sidebar-footer");
+        let handle = browser.drawn(cx, "sidebar-resize");
+        let inward = px(if trailing { 2.0 } else { -2.0 });
+        let at = point(handle.center().x + inward, footer.center().y);
+        assert!(
+            footer.contains(&at) && handle.contains(&at),
+            "the press lands where the resize edge covers the footer: {at:?} in {footer:?} and {handle:?}"
+        );
+        at
+    };
+    let _ = sharing.taken("window_drags_native");
+
+    let before = browser.state().settings.sidebar_width;
+    let at = inner_edge(cx);
+    drag_the_resize_edge(&browser, cx, at, if trailing { -40.0 } else { 40.0 });
+    assert_eq!(
+        sharing.taken("window_drags_native"),
+        0,
+        "resizing the {side} sidebar beside its footer must not move the window"
+    );
+    let after = browser.state().settings.sidebar_width;
+    assert!(
+        (after - before - 40.0).abs() < 1.0,
+        "the drag still resizes the sidebar: {before} to {after}"
+    );
+
+    let at = inner_edge(cx);
+    let zoomed = zooms();
+    double_click(&browser, cx, at);
+    assert_eq!(
+        zooms() - zoomed,
+        0,
+        "resetting the {side} sidebar's width must not zoom the window"
+    );
+    assert_eq!(sharing.taken("window_drags_native"), 0);
+    assert_eq!(
+        browser.state().settings.sidebar_width,
+        f64::from(ardia_theme::theme_look::home_sidebar_width())
+    );
+}
+
+#[gpui::test]
+fn the_docked_sidebars_resize_edge_beside_its_footer_never_moves_the_window(
+    cx: &mut TestAppContext,
+) {
+    for side in ["left", "right"] {
+        the_resize_edge_beside_the_footer_only_resizes(cx, side, false);
+    }
+}
+
+#[gpui::test]
+fn the_floating_sidebars_resize_edge_beside_its_footer_never_moves_the_window(
+    cx: &mut TestAppContext,
+) {
+    for side in ["left", "right"] {
+        the_resize_edge_beside_the_footer_only_resizes(cx, side, true);
+    }
+}
+
 #[gpui::test]
 fn double_clicking_any_frame_edge_moves_the_window_and_never_zooms(cx: &mut TestAppContext) {
     let sharing = sharing_on("frame-drag-double-click");
