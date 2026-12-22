@@ -6,6 +6,7 @@
 
 #include "ardia/linux/ac_linux_wayland_keys.h"
 #include "ardia/linux/public/ardia_engine_api.h"
+#include "base/functional/callback.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/native_ui_types.h"
 
@@ -31,6 +32,10 @@ void* EngineWaylandDisplay();
 std::optional<WaylandHostWindow> WaylandHostFromSurface(
     const ArdiaEngineWindowSurface* surface);
 void RememberWaylandHost(uint64_t handle, const WaylandHostWindow& host);
+void WaylandTabDrag(uint64_t handle,
+                    uint64_t origin,
+                    uint32_t serial,
+                    base::OnceCallback<void(uint64_t, float, float)> done);
 void ForgetWaylandHost(uint64_t handle);
 std::optional<WaylandHostWindow> WaylandHostOf(uint64_t handle);
 void* WaylandPageSurfaceOf(BrowserWindowInterface* browser);
@@ -49,6 +54,7 @@ bool PlaceWaylandPage(BrowserWindowInterface* browser,
                       uint64_t seq);
 bool WaylandPageAttachedTo(BrowserWindowInterface* browser, uint64_t parent);
 void* WaylandSurfaceOfNative(gfx::NativeWindow native);
+void SetWaylandDialogParent(gfx::NativeWindow dialog, void* parent_toplevel);
 bool PlaceWaylandNative(gfx::NativeWindow native,
                         uint64_t parent,
                         const gfx::Rect& frame,

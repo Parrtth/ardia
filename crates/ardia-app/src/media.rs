@@ -50,6 +50,7 @@ pub struct MediaState {
     pub pip_close_pauses_video_applied: Option<bool>,
     pub pip_glass_applied: Option<bool>,
     pub(crate) autoplay: autoplay::AutoplayCache,
+    pip_caption_style: Option<pip::CaptionStyle>,
     pub autoplay_blocked_at: HashMap<TabId, std::time::Instant>,
     pub full_screen_refused_at: HashMap<TabId, std::time::Instant>,
     pub full_screen_pip_hold: FullScreenPipHold,
@@ -198,6 +199,11 @@ impl AppCoordinator {
                 }
             }
             EngineEvent::PipChanged { tab, state } => self.note_pip_changed(*tab, state),
+            EngineEvent::PipActivity { tab, name, payload }
+                if name == "pictureInPictureCaptionMenu" =>
+            {
+                self.pip_caption_menu(*tab, payload);
+            }
             EngineEvent::LoadingChanged { tab, loading } => {
                 if let Some(tab) = self.state_tab(*tab) {
                     self.waking_load_changed(&tab, *loading);
@@ -343,15 +349,15 @@ impl AppCoordinator {
             media.pip_kinds.remove(tab);
             let pip = media.book.pip_open.contains(tab);
             let card = media.book.forget(tab);
-            (
-                card,
-                pip,
-                bridge
-                    .tab_runtime
-                    .get_mut(tab)
-                    .and_then(|runtime| runtime.media_access.take())
-                    .is_some(),
-            )
+            let capture = bridge
+                .tab_runtime
+                .get_mut(tab)
+                .and_then(|runtime| runtime.media_access.take())
+                .is_some();
+            if capture {
+                self.note_capture_activity(&bridge, false);
+            }
+            (card, pip, capture)
         };
         if self
             .store
@@ -379,7 +385,7 @@ impl AppCoordinator {
             }
         }
         if card || pip || capture {
-            self.signal.emit(HostTopics::PAGE);
+            self.show_tab_uses();
         }
     }
 
@@ -438,7 +444,7 @@ impl AppCoordinator {
             self.send_media_command(tab, command);
         }
         if changed {
-            self.signal.emit(HostTopics::PAGE);
+            self.show_tab_uses();
             self.wake_lifecycle();
         }
     }
@@ -689,7 +695,7 @@ impl AppCoordinator {
             bridge.media.book.set_pip(&tab, false)
         };
         if changed {
-            self.signal.emit(HostTopics::PAGE);
+            self.show_tab_uses();
             self.wake_lifecycle();
         }
     }

@@ -26,7 +26,7 @@ use crate::settings::memo::{
     DESCRIBED_ROW_ESTIMATE, Listed, ROW_ESTIMATE, group_piece, grouped_list, wrapped,
 };
 use crate::settings::panes;
-use crate::settings::subpages::{COMMAND, TitleLine, header};
+use crate::settings::subpages::{COMMAND, Sheet, TitleLine, header};
 use crate::site::model::{
     BlockerList, ContentBlockerCommand, ContentBlockerView, HiddenElement, hidden_element_title,
     parse_hiding_filter,
@@ -353,10 +353,7 @@ pub fn search_controlled_row(view: &SettingsWindowView) -> AnyElement {
 pub fn content_blocking_control(view: &SettingsWindowView, row_id: &'static str) -> AnyElement {
     let category = category_of_row(row_id).unwrap_or("ads");
     let blocker = frame_blocker(view);
-    if blocker.is_none() && !view.sub.blocker_asked.replace(true) {
-        view.host
-            .content_blocker_command(ContentBlockerCommand::Refresh);
-    }
+    ask_for_blocker_once(view, blocker);
     let available = blocker_available(blocker);
     let on = available.is_some_and(|b| category_on(b, category));
     let emit = view.emit.clone();
@@ -380,6 +377,17 @@ pub fn content_blocking_control(view: &SettingsWindowView, row_id: &'static str)
             }),
         )
         .into_any_element()
+}
+
+pub fn asks_for_blocker(view: Option<&ContentBlockerView>) -> bool {
+    blocker_available(view).is_none()
+}
+
+fn ask_for_blocker_once(view: &SettingsWindowView, blocker: Option<&ContentBlockerView>) {
+    if asks_for_blocker(blocker) && !view.sub.blocker_asked.replace(true) {
+        view.host
+            .content_blocker_command(ContentBlockerCommand::Refresh);
+    }
 }
 
 pub fn blocker_unavailable(view: &SettingsWindowView) -> bool {
@@ -1499,7 +1507,7 @@ pub fn run(
             }
         }
         "crash:resetSheet" => {
-            view.sub.sheet = Some(crate::settings::subpages::Sheet::ResetId { done: None });
+            view.sub.open_editor(Sheet::ResetId { done: None });
         }
         "crash:reset" => {
             let reply = view.host.settings_call(SettingsCall::ResetAnonymousId);

@@ -7,15 +7,10 @@ import Testing
     CoreTab(id: id, url: "https://\(id).example", title: id, isPrivate: false, lastActiveMs: lastActive)
   }
 
-  @Test func `the bar swipes in the deck's order: least recent first, the selected tab last`() {
-    let tabs = [Self.tab("alpha", 30), Self.tab("gamma", 10), Self.tab("beta", 20)]
-    #expect(SwipeOrder.recency(tabs, selectedId: "alpha").map(\.id) == ["gamma", "beta", "alpha"])
-    #expect(SwipeOrder.recency(tabs, selectedId: "gamma").map(\.id) == ["beta", "alpha", "gamma"])
-  }
-
-  @Test func `tabs used at the same moment keep their position`() {
-    let tabs = [Self.tab("a", 5), Self.tab("b", 5), Self.tab("c", 5)]
-    #expect(SwipeOrder.recency(tabs, selectedId: nil).map(\.id) == ["a", "b", "c"])
+  @Test func `bar swipes go from the least recently used tab to the current one, and ties keep tab order`() {
+    let tabs = [Self.tab("a", 9), Self.tab("b", 2), Self.tab("c", 2), Self.tab("d", 5)]
+    #expect(SwipeOrder.byUse(tabs, selectedId: "d").map(\.id) == ["b", "c", "a", "d"])
+    #expect(SwipeOrder.byUse(tabs, selectedId: nil).map(\.id) == ["b", "c", "d", "a"])
   }
 
   @Test func `a run of swipes keeps the line it started with, drops closed tabs and adds new ones at the end`() {

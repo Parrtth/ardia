@@ -53,16 +53,21 @@ public nonisolated final class CoreRuntime: CoreServices, CoreNavigationServices
   private let opener: Opener
   private let recover: Opener?
   private let unlocked: @Sendable () async -> Void
+  private let forgetsStoredBrowsing: @Sendable () async -> Bool
+  private let longestLaunchClear: Duration
 
   public init(
     flushDelay: Duration = .milliseconds(16), rulesCacheFile: URL? = nil, opener: @escaping Opener = { config in try await CoreClient.open(config) },
-    recover: Opener? = CoreRuntime.setAsideDamagedAndReopen, unlocked: @escaping @Sendable () async -> Void = CoreRuntime.protectedDataAvailable
+    recover: Opener? = CoreRuntime.setAsideDamagedAndReopen, unlocked: @escaping @Sendable () async -> Void = CoreRuntime.protectedDataAvailable,
+    forgetsStoredBrowsing: @escaping @Sendable () async -> Bool = { await LiveServices.forgetStoredBrowsing() }, longestLaunchClear: Duration = .seconds(15)
   ) {
     self.flushDelay = flushDelay
     rulesCache = rulesCacheFile.map { ContentRulesCache(file: $0) } ?? .standard()
     self.opener = opener
     self.recover = recover
     self.unlocked = unlocked
+    self.forgetsStoredBrowsing = forgetsStoredBrowsing
+    self.longestLaunchClear = longestLaunchClear
   }
 
   public static func protectedDataAvailable() async {
@@ -129,6 +134,7 @@ public nonisolated final class CoreRuntime: CoreServices, CoreNavigationServices
     } else {
       state.withLock { $0.legacySettled = true }
     }
+    await clearLeftFromLastSession(client)
     configureOmnibox(client, customEngines: [])
     guard install(client) else {
       try? await client.close()
@@ -138,6 +144,39 @@ public nonisolated final class CoreRuntime: CoreServices, CoreNavigationServices
     try? await client.core.prune()
     _ = currentTabsSnapshot(client)
     return CoreOpenReport(phase: .open, legacy: legacy, openDuration: openDuration)
+  }
+
+  private func clearLeftFromLastSession(_ client: CoreClient) async {
+    guard let attempt = client.clearOnExit.beginLaunch() else { return }
+    let sessionGone = (try? await client.clearOnExit.forgetSession(attempt: attempt)) == true
+    let restGone = await Self.answer(within: longestLaunchClear, of: forgetsStoredBrowsing)
+    _ = try? client.clearOnExit.finish(attempt: attempt, everythingGone: sessionGone && restGone)
+  }
+
+  static func answer(within limit: Duration, of work: @escaping @Sendable () async -> Bool) async -> Bool {
+    let (answers, continuation) = AsyncStream.makeStream(of: Bool.self)
+    let working = Task { continuation.yield(await work()) }
+    let waiting = Task {
+      try? await Task.sleep(for: limit)
+      continuation.yield(false)
+    }
+    defer {
+      working.cancel()
+      waiting.cancel()
+    }
+    for await answer in answers { return answer }
+    return false
+  }
+
+  func forgetSession(_ attempt: ExitClearAttempt) async -> Bool {
+    guard let client else { return false }
+    let gone = (try? await client.clearOnExit.forgetSession(attempt: attempt)) == true
+    state.withLock { state in
+      guard state.client === client else { return }
+      state.cacheGeneration &+= 1
+      state.cachedTabs = nil
+    }
+    return gone
   }
 
   private func openRecovering(_ config: CoreConfig) async throws(ArdiaShell.CoreError) -> CoreClient {
@@ -336,7 +375,16 @@ public nonisolated final class CoreRuntime: CoreServices, CoreNavigationServices
     client?.tabs.revision() ?? 0
   }
 
-  var cachedTabsSnapshot: TabsSnapshot? { state.withLock { $0.cachedTabs } }
+  struct TabsCacheMark: Sendable {
+    let snapshot: TabsSnapshot?
+    let generation: UInt64
+  }
+
+  var cachedTabsSnapshot: TabsSnapshot? { tabsCacheMark.snapshot }
+
+  var tabsCacheMark: TabsCacheMark {
+    state.withLock { TabsCacheMark(snapshot: $0.cachedTabs, generation: $0.cacheGeneration) }
+  }
 
   public func tabsSnapshot() -> CoreTabsSnapshot {
     guard let client else { return .empty }
@@ -351,7 +399,6 @@ public nonisolated final class CoreRuntime: CoreServices, CoreNavigationServices
       }
       guard let cached = state.cachedTabs, cached.revision < revision else { return }
       state.cachedTabs = change.flatMap { Self.applyDelta($0, to: cached) }
-      state.cacheGeneration &+= 1
     }
   }
 
@@ -369,16 +416,21 @@ public nonisolated final class CoreRuntime: CoreServices, CoreNavigationServices
 
   func currentTabsSnapshot(_ client: CoreClient) -> TabsSnapshot {
     let revision = client.tabs.revision()
-    let (cached, generation) = state.withLock { ($0.cachedTabs, $0.cacheGeneration) }
-    if let cached, cached.revision == revision {
+    let mark = tabsCacheMark
+    if let cached = mark.snapshot, cached.revision == revision {
       return cached
     }
     let fresh = client.tabs.snapshot()
+    keepTabs(fresh, readSince: mark, client: client)
+    return fresh
+  }
+
+  func keepTabs(_ fresh: TabsSnapshot, readSince mark: TabsCacheMark, client: CoreClient) {
     state.withLock { state in
-      guard state.client === client, state.cacheGeneration == generation else { return }
+      guard state.client === client, state.cacheGeneration == mark.generation else { return }
+      if let cached = state.cachedTabs, cached.revision > fresh.revision { return }
       state.cachedTabs = fresh
     }
-    return fresh
   }
 
   @discardableResult
@@ -425,23 +477,25 @@ public nonisolated final class CoreRuntime: CoreServices, CoreNavigationServices
   private func applyMobileWithSnapshot(
     _ action: TabAction, client: CoreClient, nowMs: Int64
   ) throws(ArdiaShell.CoreError) -> (change: TabsChange, snapshot: TabsSnapshot?) {
+    let mark = tabsCacheMark
     let change: TabsChange
     do {
       change = try client.tabs.apply(action: action, nowMs: nowMs)
     } catch {
       throw CoreMapping.error(folding: error)
     }
-    let patched = state.withLock { state -> TabsSnapshot? in
+    return (change, patchTabs(change, for: action, since: mark, client: client))
+  }
+
+  func patchTabs(_ change: TabsChange, for action: TabAction, since mark: TabsCacheMark, client: CoreClient) -> TabsSnapshot? {
+    state.withLock { state in
       guard state.client === client else { return nil }
+      let cached = state.cachedTabs ?? (state.cacheGeneration == mark.generation ? mark.snapshot : nil)
+      let next = cached.flatMap { Self.applyDelta(change, for: action, to: $0) }
       state.cacheGeneration &+= 1
-      guard let cached = state.cachedTabs, let next = Self.applyDelta(change, for: action, to: cached) else {
-        state.cachedTabs = nil
-        return nil
-      }
       state.cachedTabs = next
       return next
     }
-    return (change, patched)
   }
 
   static func applyDelta(_ change: TabsChange, for action: TabAction, to cached: TabsSnapshot) -> TabsSnapshot? {
@@ -452,6 +506,7 @@ public nonisolated final class CoreRuntime: CoreServices, CoreNavigationServices
   static func applyDelta(_ change: TabsChange, to cached: TabsSnapshot) -> TabsSnapshot? {
     let changeMutated =
       !change.upserted.isEmpty || !change.removedIds.isEmpty || !change.endedPageIds.isEmpty || change.clearArchived || change.opened != nil
+      || change.spaces != nil
     let expectedRevision = changeMutated ? (cached.revision == .max ? .max : cached.revision + 1) : cached.revision
     guard change.revision == expectedRevision else { return nil }
     var open = cached.open
@@ -475,7 +530,7 @@ public nonisolated final class CoreRuntime: CoreServices, CoreNavigationServices
       selectedId: change.selectedId,
       archivedCount: change.archivedCount,
       canReopen: change.canReopen,
-      spaces: cached.spaces
+      spaces: change.spaces ?? cached.spaces
     )
   }
 

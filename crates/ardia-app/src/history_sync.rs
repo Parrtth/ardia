@@ -231,7 +231,7 @@ pub(crate) async fn history_worker<T: Send + 'static>(
 ) -> EngineResult<T> {
     let (send, receive) = futures::channel::oneshot::channel();
     let wake = app.weak();
-    crate::counted::thread_under("ardia-history", crate::counted::token(), move || {
+    crate::counted::utility_under("ardia-history", crate::counted::token(), move || {
         let _ = send.send(work());
         if let Some(app) = wake.upgrade() {
             app.wake();
@@ -454,6 +454,13 @@ impl AppCoordinator {
                 app.wake();
             }
         });
+    }
+
+    pub(crate) fn invalidate_engine_history(&self) {
+        self.bridge
+            .lock()
+            .history_loaded
+            .retain(|_, state| matches!(state, HistoryLoadState::Carrying { .. }));
     }
 
     pub(crate) fn load_engine_history(&self) {

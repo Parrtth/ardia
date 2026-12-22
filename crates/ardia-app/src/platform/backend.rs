@@ -3,8 +3,6 @@ pub(crate) mod account_secrets;
 #[cfg(test)]
 #[path = "../child_cpu/counters.rs"]
 pub(crate) mod child_counters;
-#[path = "../child_cpu/platform.rs"]
-pub(crate) mod child_cpu;
 #[path = "../import_readers/chromium_secrets/platform.rs"]
 pub(crate) mod chromium_secrets;
 #[path = "../cli/platform.rs"]
@@ -14,6 +12,9 @@ pub(crate) mod control_peer;
 #[cfg(test)]
 #[path = "../system_contrast/desktop.rs"]
 mod desktop_contrast;
+#[cfg(unix)]
+#[path = "../control_doorbell/unix/platform.rs"]
+pub(crate) mod doorbell_admission;
 #[path = "../hosted_desktop/platform.rs"]
 pub(crate) mod hosted_desktop;
 #[path = "../ipc/platform/launch.rs"]
@@ -50,8 +51,13 @@ pub(crate) mod proc_stats;
 pub(crate) mod process_parent;
 #[path = "../plugins/programs/os/layout.rs"]
 pub(crate) mod program_layout;
+#[cfg(test)]
+#[path = "../relaunch/environment.rs"]
+mod relaunch_environment;
 #[path = "../plugins/v3/safe_mode/platform.rs"]
 pub(crate) mod safe_mode;
+#[path = "../shell/platform/native.rs"]
+pub(crate) mod shell_backend;
 #[cfg(test)]
 #[path = "../sync_engine/keys/adopting.rs"]
 pub(crate) mod sync_key_adoption;
@@ -71,11 +77,16 @@ pub(crate) mod update_worker;
 #[path = "../premain/uptime.rs"]
 pub(crate) mod uptime;
 
-pub(crate) use crate::boot::platform as launch;
+pub(crate) use crate::platform::boot as launch;
 
 pub(crate) const DESKTOP_OS: Option<ardia_platform::OsKind> = None;
 
 pub(crate) fn observe_contrast(_: std::sync::Weak<crate::coordinator::AppCoordinator>) {}
+
+#[cfg(unix)]
+pub(crate) fn discard_staged(dir: std::os::fd::BorrowedFd<'_>, staged: &str) {
+    let _ = ardia_fs::atomic::unlink_at(dir, staged);
+}
 
 #[cfg(unix)]
 pub(crate) fn publish_staged(
@@ -87,3 +98,13 @@ pub(crate) fn publish_staged(
 }
 
 pub(crate) use update_relaunch::take_update;
+#[cfg(test)]
+pub(crate) use update_relaunch::{UpdateFlags, update_flags};
+
+#[path = "../updater"]
+pub mod updater {
+    #[path = "platform.rs"]
+    pub(crate) mod platform;
+
+    include!("../updater/mod.rs");
+}

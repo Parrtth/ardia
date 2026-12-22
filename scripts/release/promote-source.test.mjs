@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import YAML from "yaml";
+import { requirePackage } from "../lib/packages.cjs";
+import { SCRATCH_GIT_CONFIG } from "../lib/scratch-git.mjs";
+
+const YAML = requirePackage("yaml");
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const script = join(root, "scripts/release/promote-source.sh");
@@ -118,6 +121,7 @@ test("a passing dry run on an earlier commit of the same version is promoted and
     source_has_symbols: "true",
     source_has_intel: "false",
     source_has_intel_zip: "false",
+    source_has_intel_dmg: "false",
     source_has_intel_symbols: "false",
     source_has_linux: "false",
     source_has_linux_rpm: "false",
@@ -171,10 +175,11 @@ test("the macOS candidate and a passed dry-run publish job are required", () => 
 });
 
 test("Intel ships only when its artifacts are there and its launch check passed", () => {
-  const intel = promote({ artifacts: [...macArtifacts, "intel-release", "intel-release-zip", "intel-release-symbols"], jobsPassed: [...passedJobs, "intel-launch"] });
+  const intel = promote({ artifacts: [...macArtifacts, "intel-release", "intel-release-zip", "intel-release-dmg", "intel-release-symbols"], jobsPassed: [...passedJobs, "intel-launch"] });
   assert.equal(intel.status, 0, intel.stdout);
   assert.equal(intel.values.source_has_intel, "true");
   assert.equal(intel.values.source_has_intel_zip, "true");
+  assert.equal(intel.values.source_has_intel_dmg, "true");
   assert.equal(intel.values.source_has_intel_symbols, "true");
   refused({ artifacts: [...macArtifacts, "intel-release"], jobsFailed: ["intel-launch"] }, /intel-launch job didn't pass/);
 });
@@ -258,7 +263,7 @@ test("promoting skips every build, sign and smoke job and still runs publish, ar
   const results = simulate(promotedInputs, promotedOutputs);
   const ran = Object.keys(results).filter((name) => results[name] === "success").sort();
   assert.deepEqual(ran, ["arch", "aur", "iphone", "preflight", "publish", "site-downloads"]);
-  for (const name of ["checks", "checks-macos", "build", "sign-package", "appcast-deltas", "gpui-invariants", "gpui-smoke", "gpui-update-smoke", "intel-build", "intel-sign-package", "intel-launch", "linux", "linux-arm64", "linux-arm64-flatpak", "linux-arm64-sign", "linux-sign", "linux-rpm-sign", "windows", "windows-sign"]) {
+  for (const name of ["checks", "checks-macos", "build", "sign-package", "appcast-deltas", "gpui-invariants", "gpui-smoke", "gpui-update-smoke", "intel-build", "intel-sign-package", "intel-appcast-deltas", "intel-launch", "linux", "linux-arm64", "linux-arm64-flatpak", "linux-arm64-sign", "linux-sign", "linux-rpm-sign", "windows", "windows-sign"]) {
     assert.equal(results[name], "skipped", name);
   }
   const nightly = simulate({ ...promotedInputs, version: "0.2.52-nightly.4" }, promotedOutputs);
@@ -301,7 +306,7 @@ test("site downloads follow the primary publication even if Intel later fails", 
 test("without from_run every build, sign and smoke job runs and publish waits for them", () => {
   const plain = { promoted: "false", source_run_id: "", tag_sha: HEAD };
   const results = simulate({ ...promotedInputs, from_run: "" }, plain);
-  for (const name of ["checks", "checks-macos", "build", "sign-package", "appcast-deltas", "gpui-invariants", "gpui-smoke", "gpui-update-smoke", "intel-build", "intel-sign-package", "intel-launch", "linux", "linux-arm64-flatpak", "linux-sign", "windows", "windows-sign", "publish", "arch", "aur"]) {
+  for (const name of ["checks", "checks-macos", "build", "sign-package", "appcast-deltas", "gpui-invariants", "gpui-smoke", "gpui-update-smoke", "intel-build", "intel-sign-package", "intel-appcast-deltas", "intel-launch", "linux", "linux-arm64-flatpak", "linux-sign", "windows", "windows-sign", "publish", "arch", "aur"]) {
     assert.equal(results[name], "success", name);
   }
   const dry = simulate({ ...promotedInputs, from_run: "", dry_run: true }, plain);
@@ -309,6 +314,7 @@ test("without from_run every build, sign and smoke job runs and publish waits fo
   assert.equal(dry["site-downloads"], "skipped");
   const armOnly = simulate({ ...promotedInputs, from_run: "" }, plain, "false");
   assert.equal(armOnly["intel-sign-package"], "skipped");
+  assert.equal(armOnly["intel-appcast-deltas"], "skipped");
   assert.equal(armOnly["intel-launch"], "skipped");
   assert.equal(armOnly.publish, "success");
   assert.equal(dry.publish, "success");
@@ -345,7 +351,7 @@ test("publish downloads the promoted run's artifacts and tags the commit the dry
   assert.equal(verify.env.TAG_SHA, "${{ needs.preflight.outputs.tag_sha }}");
   assert.match(verify.run, /grep -Fxq "commit \$TAG_SHA" "\$dist\/provenance\.txt"/);
   assert.match(verify.run, /notarized by Apple/);
-  const intel = publish.steps.find((step) => step.name === "Check Intel release artifacts");
+  const intel = publish.steps.find((step) => step.id === "linux-assets");
   assert.equal(intel.env.TAG_SHA, "${{ needs.preflight.outputs.tag_sha }}");
   assert.match(intel.run, /grep -Fxq "commit \$TAG_SHA"/);
   const tag = publish.steps.find((step) => step.name === "Tag");
@@ -359,7 +365,7 @@ test("the tag step tags a promoted commit the shallow checkout lacks", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "promote-tag-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const git = (cwd, ...args) => {
-    const result = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
+    const result = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: SCRATCH_GIT_CONFIG, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
@@ -373,7 +379,7 @@ test("the tag step tags a promoted commit the shallow checkout lacks", (t) => {
   const clone = join(dir, "clone");
   git(dir, "clone", "-q", "--depth", "1", `file://${origin}`, clone);
   const tag = jobs.publish.steps.find((step) => step.name === "Tag");
-  const result = spawnSync("bash", ["-c", tag.run], { cwd: clone, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", VERSION: "0.2.52", TAG_SHA: built } });
+  const result = spawnSync("bash", ["-c", tag.run], { cwd: clone, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: SCRATCH_GIT_CONFIG, VERSION: "0.2.52", TAG_SHA: built } });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(git(origin, "rev-parse", "v0.2.52^{commit}"), built);
 });

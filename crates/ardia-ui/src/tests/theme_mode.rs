@@ -157,7 +157,10 @@ fn delete_profile_wraps_inside_the_settings_palette_and_keeps_both_actions_visib
     cx.update(crate::alert::install_prompt_builder);
     for (appearance, profile) in [("dark", "light"), ("light", "dark")] {
         let handle = settings_window(cx, appearance, profile);
-        let question = crate::settings::delete_profile_question(&"W".repeat(600));
+        let question = crate::settings::delete_profile_question(
+            &"W".repeat(600),
+            crate::settings::DeletedData::OnlyContainers,
+        );
         let (panel, mut answer) = handle
             .update(cx, |view, window, cx| {
                 (
@@ -456,20 +459,61 @@ fn settings_opened_from_incognito_light_stays_light_and_confirms_without_main_wi
                 .all(|appearance| *appearance == gpui::BackdropAppearance::Light),
         "Settings popovers pin their NSVisualEffectView appearance to light: {popover_appearances:?}"
     );
-    handle.with_view(cx, |view, window, cx| {
-        view.handle(
-            crate::msg::Msg::Command("settings:deleteProfile".into()),
-            window,
-            cx,
+    use crate::settings::DeletedData;
+    let shared = if crate::popovers::tab_menu_extras::TAB_CONTAINERS {
+        DeletedData::OnlyContainers
+    } else {
+        DeletedData::Nothing
+    };
+    for (profile, shares, deleted) in [
+        ("default", false, DeletedData::Nothing),
+        ("work", false, DeletedData::Everything),
+        ("work", true, shared),
+    ] {
+        if shares {
+            let work = host.store().snapshot().profile_order[1].clone();
+            host.dispatch(Action::CreateContainer {
+                profile: work.clone(),
+                name: "Bank".into(),
+                color: Default::default(),
+                icon: None,
+            });
+            host.dispatch(Action::ShareProfileData {
+                profile: work,
+                with: ardia_state::ProfileId::default_profile(),
+            });
+            cx.run_until_parked();
+        }
+        let questions = || -> Vec<_> {
+            let calls = host.calls().into_iter();
+            calls
+                .filter_map(|call| match call {
+                    crate::mock::HostCall::Confirm { question, .. } => Some(question.message),
+                    _ => None,
+                })
+                .collect()
+        };
+        let before = questions().len();
+        handle.with_view(cx, |view, window, cx| {
+            view.profile = view
+                .state
+                .profiles
+                .values()
+                .find(|p| (p.id.as_str() == "default") == (profile == "default"))
+                .map(|p| p.id.clone());
+            view.handle(
+                crate::msg::Msg::Command("settings:deleteProfile".into()),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            questions()[before..],
+            [crate::settings::delete_profile_question("", deleted).message],
+            "Settings asks about {profile} even when only an Incognito window is open"
         );
-    });
-    cx.run_until_parked();
-    assert!(
-        host.calls()
-            .iter()
-            .any(|call| matches!(call, crate::mock::HostCall::Confirm { .. })),
-        "Settings confirmation attaches even when only an Incognito window is open"
-    );
+    }
 }
 
 #[gpui::test]

@@ -5,6 +5,7 @@ pub mod commands;
 pub mod desktop;
 pub mod engine_api;
 pub mod error;
+mod event_weight;
 pub mod events;
 pub mod launch;
 pub mod loader;
@@ -18,12 +19,9 @@ pub mod services;
 pub mod types;
 mod wire_engine;
 
-#[cfg(target_os = "linux")]
-pub mod linux;
-#[cfg(target_os = "macos")]
-pub mod macos;
-#[cfg(target_os = "windows")]
-pub mod windows;
+#[cfg_attr(target_os = "macos", path = "platform/macos.rs")]
+mod platform;
+pub use platform::host::*;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -37,8 +35,8 @@ pub use commands::{
 };
 pub use error::{EngineError, EngineResult};
 pub use events::{
-    DEFAULT_EVENT_CAPACITY, EngineEvent, EventBus, EventStamp, EventSubscription,
-    OPEN_PROMPT_LIMIT, PromptKey, UrlSender,
+    DEFAULT_EVENT_CAPACITY, EXTENSION_ACTIVATION, EngineEvent, EventBus, EventStamp,
+    EventSubscription, OPEN_PROMPT_LIMIT, PromptKey, UrlSender,
 };
 pub use launch::{LaunchOptions, is_background, merge_feature_lists};
 pub use mock::MockBrowserEngine;
@@ -97,7 +95,6 @@ pub trait BrowserEngine {
     fn default_profile(&self) -> EngineResult<EngineProfileId>;
     fn load_profile(&self, directory_name: &str) -> Reply<EngineProfileId>;
     fn off_the_record_profile(&self, profile: EngineProfileId) -> Reply<EngineProfileId>;
-    fn delete_profile(&self, profile: EngineProfileId) -> Reply<bool>;
     fn profile_info(&self, profile: EngineProfileId) -> EngineResult<ProfileInfo>;
     fn profile_command(
         &self,
@@ -152,9 +149,9 @@ pub trait BrowserEngine {
             "attach app windows: this engine makes its own",
         ))
     }
-    fn detach_app_window(&self, window: EngineWindowId) {
-        let _ = window;
-    }
+    fn detach_app_window(&self, _window: EngineWindowId) {}
+    fn app_window_closed(&self, _native: u64) {}
+    fn presents_extension_windows(&self) -> bool;
     fn set_tab_slot(
         &self,
         _window: EngineWindowId,
@@ -358,8 +355,11 @@ pub trait BrowserEngine {
         self.global(GlobalCommand::SetVideoUpscaling { enabled })
     }
 
-    fn set_link_keys(&self, peek: &str, split: &str) -> EngineResult<()> {
-        let _ = (peek, split);
+    fn set_pages_peeking_other_sites(&self, _pages: &[EngineTabId]) -> EngineResult<()> {
+        Err(EngineError::Unsupported("peek links to other sites"))
+    }
+
+    fn set_link_keys(&self, _peek: &str, _split: &str) -> EngineResult<()> {
         Err(EngineError::Unsupported("set the link peek keys"))
     }
 

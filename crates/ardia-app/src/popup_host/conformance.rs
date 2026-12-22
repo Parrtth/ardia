@@ -174,17 +174,21 @@ fn stale_escapes_leave_replacement_popovers_and_extension_tabs_open() {
     assert_eq!(shown(), None);
     let replace = |id| {
         let tab = EngineTabId::from_raw(id).unwrap();
-        app.bridge.lock().popups.insert(
+        let mut bridge = app.bridge.lock();
+        bridge.popups.insert(
             window.clone(),
             crate::extensions::PopupEntry {
                 extension_id: "sample".into(),
+                anchor: None,
                 name: "Sample".into(),
                 engine_tab: tab,
                 opened_on: TabId::from("source"),
                 size: (200.0, 300.0),
+                content_scale: None,
                 sized: true,
             },
         );
+        bridge.mirror_escape_facts(&window);
         tab
     };
     replace(101);

@@ -47,6 +47,7 @@ test("a template saved mid-write is refused, a settled one passes", () => {
   assert.deepEqual(templateProblems(good), []);
   const midWrite = { sizes: { uboStoreMB: 96.0, uboBlobsMB: 7.8, uboLogMB: 3.4 }, components: good.components };
   assert.equal(templateProblems(midWrite).length, 3);
+  assert.equal(templateProblems({ ...midWrite, uboSeeded: true }).length, 3);
   assert.match(templateProblems({ ...good, components: { PKIMetadata: { version: null, checked: true } } })[0], /PKIMetadata isn't installed/);
 });
 
@@ -58,6 +59,22 @@ test("both Helium's and upstream uBO's compiled stores pass, an empty or runaway
   assert.deepEqual(templateProblems(withStore(85)), []);
   assert.match(templateProblems(withStore(24.9)).join(), /uBO's store is 24\.9 MB, outside 25–85 MB/);
   assert.match(templateProblems(withStore(85.1)).join(), /uBO's store is 85\.1 MB, outside 25–85 MB/);
+});
+
+test("an app that ships uBO's compiled engine keeps no compiled lists, so its settled store is smaller", () => {
+  const seeded = (uboStoreMB, uboBlobsMB = 16.6) => ({ ...good, uboSeeded: true, sizes: { ...good.sizes, uboStoreMB, uboBlobsMB } });
+  assert.deepEqual(templateProblems(seeded(22)), []);
+  assert.deepEqual(templateProblems(seeded(15.6, 9.9)), []);
+  const unseeded = templateProblems({ ...seeded(15.6, 9.9), uboSeeded: false }).join();
+  assert.match(unseeded, /store is 15\.6 MB, outside 25–85 MB/);
+  assert.match(unseeded, /blobs are 9\.9 MB, outside 15–40 MB/);
+  assert.match(templateProblems({ ...seeded(22), uboSeeded: false }).join(), /outside 25–85 MB/);
+  assert.match(templateProblems(seeded(12.9, 9.9)).join(), /store is 12\.9 MB, outside 13–85 MB/);
+  assert.match(templateProblems(seeded(85.1, 9.9)).join(), /store is 85\.1 MB, outside 13–85 MB/);
+  assert.match(templateProblems(seeded(15.6, 7.9)).join(), /blobs are 7\.9 MB, outside 8–40 MB/);
+  assert.match(templateProblems(seeded(15.6, 40.1)).join(), /blobs are 40\.1 MB, outside 8–40 MB/);
+  assert.deepEqual(sidesProblems([seeded(22), withStore(31.2)]), []);
+  assert.deepEqual(sidesProblems([seeded(15.6, 9.9), seeded(22)]), []);
 });
 
 test("sides straddling the Helium uBO switch pass, a half-seeded side is still refused", () => {

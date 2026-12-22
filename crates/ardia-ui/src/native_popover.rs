@@ -1,11 +1,13 @@
+mod style;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use ardia_state::Action;
 use ardia_state::tabs::Tab;
 use ardia_state::windows::Popover;
+use ardia_state::{Action, TabId};
 use base64::Engine as _;
 use futures::StreamExt as _;
 use gpui::{App, Context, Image, Window};
@@ -25,9 +27,10 @@ pub enum Edge {
     Above,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PopoverEvent {
     Press(String),
+    PressAt(String, [f32; 4]),
     Menu(String),
     Closed,
 }
@@ -40,9 +43,24 @@ impl PopoverEvent {
         let (kind, id) = text.split_once(':')?;
         match kind {
             "press" => Some(Self::Press(id.to_owned())),
+            "press-at" => {
+                let (bounds, id) = id.split_once(':')?;
+                let bounds: [f32; 4] = serde_json::from_str(bounds).ok()?;
+                let [_, _, width, height] = bounds;
+                (bounds.iter().all(|value| value.is_finite()) && width > 0.0 && height > 0.0)
+                    .then(|| Self::PressAt(id.to_owned(), bounds))
+            }
             "menu" => Some(Self::Menu(id.to_owned())),
             _ => None,
         }
+    }
+}
+
+fn fits(kind: &Popover, chrome: &Chrome, window: &Window, cx: &App) -> bool {
+    match kind {
+        Popover::SiteControls => true,
+        Popover::Downloads => crate::popovers::downloads::native_pointer_fits(chrome, window, cx),
+        _ => false,
     }
 }
 
@@ -57,6 +75,7 @@ pub struct Wanted {
 
 pub struct Shown {
     popover: Popover,
+    tab: Option<TabId>,
     generation: u64,
     json: String,
     presses: Rc<RefCell<Answers>>,
@@ -69,7 +88,7 @@ const REOPEN_GUARD: Duration = Duration::from_millis(400);
 pub struct NativePopovers {
     shown: Option<Shown>,
     generation: u64,
-    dismissed: Option<(Popover, Instant)>,
+    dismissed: Option<(Popover, Option<TabId>, Instant)>,
 }
 
 impl NativePopovers {
@@ -81,18 +100,15 @@ impl NativePopovers {
         let Some(shown) = self.shown.take_if(|shown| shown.generation == generation) else {
             return false;
         };
-        self.dismissed = Some((shown.popover, now));
+        self.dismissed = Some((shown.popover, shown.tab, now));
         true
     }
 
-    pub fn just_dismissed(&mut self, popover: &Popover, now: Instant) -> bool {
-        let recent = self.dismissed.as_ref().is_some_and(|(was, at)| {
-            was == popover && now.saturating_duration_since(*at) < REOPEN_GUARD
+    pub fn just_dismissed(&mut self, popover: &Popover, tab: Option<&TabId>, now: Instant) -> bool {
+        let recent = self.dismissed.take_if(|(was, _, at)| {
+            &*was == popover && now.saturating_duration_since(*at) < REOPEN_GUARD
         });
-        if recent {
-            self.dismissed = None;
-        }
-        recent
+        recent.is_some_and(|(_, owner, _)| tab.is_none() || owner.as_ref() == tab)
     }
 }
 
@@ -101,6 +117,7 @@ struct Envelope<'a, T: Serialize> {
     kind: &'a str,
     dark: bool,
     glass: bool,
+    style: style::PopoverStyle,
     anchor: [f32; 4],
     edge: Edge,
     body: &'a T,
@@ -118,6 +135,7 @@ pub fn envelope<T: Serialize>(
         kind,
         dark: c.p.dark,
         glass: c.look.glass,
+        style: style::PopoverStyle::new(c.p, kind),
         anchor: [
             scaled(anchor.x),
             scaled(anchor.y),
@@ -215,7 +233,14 @@ pub fn site_wanted(c: &Chrome, spec: &PanelSpec, anchor: Rect) -> Wanted {
         .extensions
         .iter()
         .map(|item| {
-            presses.insert(item.id.clone(), item.msgs.clone());
+            presses.insert(
+                item.id.clone(),
+                item.msgs
+                    .iter()
+                    .cloned()
+                    .map(|msg| msg.at_extension_anchor(anchor))
+                    .collect(),
+            );
             if let Some(target) = &item.menu {
                 menus.insert(item.id.clone(), vec![menu_msg(target.clone())]);
             }
@@ -284,15 +309,29 @@ pub struct Surface<'a> {
     pub sidebar_toggle: bool,
 }
 
-pub fn present(
+pub(crate) struct Presentation<'a> {
+    pub gpui: Option<&'a Popover>,
+    pub immediate: Option<&'a Popover>,
+}
+
+pub(crate) fn present<'a>(
     state: &mut NativePopovers,
     c: &Chrome,
-    popover: Option<Popover>,
+    popover: Option<&'a Popover>,
     surface: Surface,
     window: &mut Window,
     cx: &mut App,
-) {
-    let wanted = match popover {
+) -> Presentation<'a> {
+    let was_native = state
+        .shown
+        .as_ref()
+        .is_some_and(|shown| Some(&shown.popover) == popover);
+    let native = popover.filter(|kind| {
+        c.host.native_popovers() && fits(kind, c, window, cx) && c.host.prepare_native_popovers()
+    });
+    let wait_for_owner =
+        matches!(native, Some(Popover::Downloads)) && !was_native && !window.is_window_active();
+    let wanted = match native.filter(|_| !wait_for_owner) {
         Some(Popover::SiteControls) => surface.tab.map(|tab| {
             crate::site::render::native_site_wanted(
                 c,
@@ -303,14 +342,7 @@ pub fn present(
             )
         }),
         Some(Popover::Downloads) => {
-            if !state
-                .shown
-                .as_ref()
-                .is_some_and(|shown| shown.popover == Popover::Downloads)
-            {
-                if !window.is_window_active() {
-                    return sync(state, c, None, window, cx);
-                }
+            if !was_native {
                 crate::pages::downloads::recheck_files();
             }
             Some(crate::popovers::native_downloads_wanted(c))
@@ -318,6 +350,11 @@ pub fn present(
         _ => None,
     };
     sync(state, c, wanted, window, cx);
+    let native = state.is_open() || wait_for_owner;
+    Presentation {
+        gpui: popover.filter(|_| !native),
+        immediate: popover.filter(|_| native || was_native),
+    }
 }
 
 impl BrowserWindowView {
@@ -354,9 +391,15 @@ pub fn sync(
         }
         return;
     };
+    let tab = c
+        .active
+        .filter(|_| wanted.popover == Popover::SiteControls)
+        .map(|tab| tab.id.clone());
     if let Some(shown) = state.shown.as_mut()
         && shown.popover == wanted.popover
+        && (shown.tab == tab || c.ui.toolbar_popover.is_none())
     {
+        shown.tab = tab;
         *shown.presses.borrow_mut() = wanted.presses;
         *shown.menus.borrow_mut() = wanted.menus;
         if shown.json != wanted.json {
@@ -381,6 +424,7 @@ pub fn sync(
     let menus = Rc::new(RefCell::new(wanted.menus));
     state.shown = Some(Shown {
         popover: wanted.popover,
+        tab,
         generation,
         json: wanted.json,
         presses: Rc::clone(&presses),
@@ -392,6 +436,17 @@ pub fn sync(
             while let Some(event) = events.next().await {
                 let msgs = match &event {
                     PopoverEvent::Press(id) => presses.borrow().get(id).cloned(),
+                    PopoverEvent::PressAt(id, bounds) => {
+                        let [x, y, width, height] =
+                            bounds.map(|value| crate::scale::points(gpui::px(value)));
+                        let anchor = Rect::new(x, y, width, height);
+                        presses.borrow().get(id).map(|msgs| {
+                            msgs.iter()
+                                .cloned()
+                                .map(|msg| msg.at_extension_anchor(anchor))
+                                .collect()
+                        })
+                    }
                     PopoverEvent::Menu(id) => menus.borrow().get(id).cloned(),
                     PopoverEvent::Closed => None,
                 };
@@ -427,6 +482,20 @@ mod tests {
             Some(PopoverEvent::Menu("download:42".to_owned()))
         );
         assert_eq!(PopoverEvent::parse("closed"), Some(PopoverEvent::Closed));
+        assert_eq!(
+            PopoverEvent::parse("press-at:[10,20,30,40]:site-extension:alpha"),
+            Some(PopoverEvent::PressAt(
+                "site-extension:alpha".to_owned(),
+                [10.0, 20.0, 30.0, 40.0],
+            )),
+        );
+        for invalid in [
+            "press-at:[10,20,0,40]:site-extension:alpha",
+            "press-at:[10,20,30]:site-extension:alpha",
+            "press-at:[10,20,30,1e1000]:site-extension:alpha",
+        ] {
+            assert_eq!(PopoverEvent::parse(invalid), None);
+        }
         assert_eq!(PopoverEvent::parse("other:x"), None);
         assert_eq!(PopoverEvent::parse(""), None);
     }

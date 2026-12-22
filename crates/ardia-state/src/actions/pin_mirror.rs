@@ -305,7 +305,7 @@ fn split_sig(v: &SplitView) -> String {
     )
 }
 
-fn pinned_section(s: &BrowserState, w: &BrowserWindow, profile: &ProfileId) -> Section {
+pub(super) fn pinned_section(s: &BrowserState, w: &BrowserWindow, profile: &ProfileId) -> Section {
     with_splits(s, w, section_of(s, w, profile))
 }
 
@@ -838,9 +838,9 @@ impl Tx<'_> {
         t.pinned_url = src
             .pinned_url
             .clone()
-            .filter(|u| !u.is_empty())
+            .filter(|u| !crate::tabs::is_blank_address(u))
             .or_else(|| tile.then(|| src.url.clone()))
-            .filter(|u| !u.is_empty());
+            .filter(|u| !crate::tabs::is_blank_address(u));
         t.custom_title = src.custom_title.clone();
         t.custom_icon = src.custom_icon.clone();
         t.tile_letters = src.tile_letters.clone();
@@ -885,6 +885,7 @@ impl Tx<'_> {
             let mut found = same
                 .iter()
                 .find(|m| m.page.has_page())
+                .or_else(|| same.iter().find(|m| !pin_home(m).is_empty()))
                 .or_else(|| same.first())
                 .map(|m| Arc::clone(m));
             if found.is_none() && tile {
@@ -906,26 +907,26 @@ impl Tx<'_> {
                 }
                 Some(t) => {
                     used.insert(t.id.clone());
-                    let pinned_url = src
-                        .pinned_url
-                        .clone()
-                        .filter(|u| !u.is_empty())
-                        .or_else(|| tile.then(|| src.url.clone()))
-                        .filter(|u| !u.is_empty());
+                    let pinned_url = crate::tabs::pins::pin_home_address(
+                        src.pinned_url.as_deref(),
+                        if tile { &src.url } else { "" },
+                    )
+                    .or_else(|| super::pin_homes::pin_home_of(&t, true));
                     if let Some(home) = pinned_url.as_deref()
                         && t.pinned_url != pinned_url
                     {
                         self.update_pane_origin_url(&t.id, home);
                     }
                     let target = if tile {
-                        Some(pin_home(src).to_owned())
+                        pinned_url.clone()
                     } else {
                         src.pinned_url
                             .as_deref()
-                            .filter(|home| !home.is_empty())
+                            .filter(|home| !crate::tabs::is_blank_address(home))
                             .filter(|home| {
                                 t.pinned_url.as_deref().is_some_and(|was| {
-                                    !was.is_empty() && !super::pin_homes::same_address(was, home)
+                                    !crate::tabs::is_blank_address(was)
+                                        && !super::pin_homes::same_address(was, home)
                                 })
                             })
                             .map(str::to_owned)

@@ -1,6 +1,3 @@
-#[cfg_attr(target_os = "macos", path = "macos.rs")]
-mod platform;
-
 pub use platform::api::*;
 
 use std::collections::BTreeMap;
@@ -24,19 +21,12 @@ pub struct Variant {
 
 macro_rules! art {
     ($name:literal) => {
-        Some(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/resources/app-icons/",
-            $name,
-            ".png"
-        )) as &'static [u8])
+        Some(include_bytes!(concat!("../../resources/app-icons/", $name, ".png")) as &'static [u8])
     };
 }
 
-pub const DEFAULT_ARTWORK: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/resources/AppIcon.appiconset/icon_128x128_2x.png"
-));
+pub const DEFAULT_ARTWORK: &[u8] =
+    include_bytes!("../../resources/AppIcon.appiconset/icon_128x128_2x.png");
 
 pub static VARIANTS: [Variant; 14] = [
     Variant {
@@ -246,6 +236,7 @@ impl Previews {
             .name("ardia-icon-previews".into())
             .spawn(move || {
                 let _counting = carried.enter();
+                ardia_platform::scheduling::ThreadRole::Utility.apply();
                 self.fill();
             });
         if started.is_err()

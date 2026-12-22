@@ -1422,7 +1422,7 @@ pub fn passing_gate<R>(run: impl FnOnce() -> R) -> R {
 }
 
 pub enum Gated {
-    Proceed(Action),
+    Proceed(Box<Action>),
     Done(Box<Outcome>),
     Fail(ardia_state::ActionError),
 }
@@ -1451,13 +1451,13 @@ impl AppCoordinator {
 
     pub(crate) fn gate_opening_action(&self, action: Action) -> Gated {
         if PASSED.get() {
-            return Gated::Proceed(action);
+            return Gated::Proceed(Box::new(action));
         }
         match action {
             Action::Navigate { tab, input } => {
                 let state = self.store().snapshot();
                 let Some(listed) = state.tab(tab.as_str()) else {
-                    return Gated::Proceed(Action::Navigate { tab, input });
+                    return Gated::Proceed(Box::new(Action::Navigate { tab, input }));
                 };
                 let url = ardia_state::omnibox::url::resolve_input(
                     &input,
@@ -1491,9 +1491,9 @@ impl AppCoordinator {
                     None => Gated::Done(Box::default()),
                     Some(Some(Opening::Cancel)) => Gated::Done(Box::default()),
                     Some(Some(Opening::Url(target))) => {
-                        Gated::Proceed(Action::Navigate { tab, input: target })
+                        Gated::Proceed(Box::new(Action::Navigate { tab, input: target }))
                     }
-                    Some(None) => Gated::Proceed(Action::Navigate { tab, input }),
+                    Some(None) => Gated::Proceed(Box::new(Action::Navigate { tab, input })),
                 }
             }
             Action::NewTab { window, tab }
@@ -1534,7 +1534,7 @@ impl AppCoordinator {
                     }
                 })
             }
-            other => Gated::Proceed(other),
+            other => Gated::Proceed(Box::new(other)),
         }
     }
 }
@@ -1584,7 +1584,7 @@ pub fn plan_routed(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct Sink;
@@ -1603,6 +1603,14 @@ mod tests {
         let writer: crate::control_events::Writer =
             std::sync::Arc::new(parking_lot::Mutex::new(Box::new(Sink)));
         crate::control_events::connected(connection, writer);
+    }
+
+    pub(crate) fn open_decision(connection: u64) -> Asked {
+        listening(connection);
+        let raws = json!([{"name": format!("Ask {connection}"), "on": "tab.opening", "run": ["/bin/cat"]}]);
+        let loaded = hooks(json!({ "hooks": raws }));
+        serve_hooks(connection, Some(&raws), &loaded).expect("served");
+        request(&held_clock().0, &loaded[0], "tab.opening", json!({})).expect("asked")
     }
 
     fn serial() -> crate::control_scope::Entered {

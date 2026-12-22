@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { closedPath, refusedHere } from "../lib/closed-path.mjs";
 
 process.env.ARDIA_LSREGISTER = "/nonexistent/ardia-test-lsregister";
 
@@ -333,15 +334,16 @@ test("a GPUI nightly while the newest nightly is still React Native carries data
   ]);
 });
 
-test("delta-test.sh serves the whole zip when the React Native to GPUI stable built no delta, without failing", { skip: !onMac && "needs a Mac" }, () => {
+test("delta-test.sh serves the whole zip when the React Native to GPUI stable built no delta, without failing", { skip: onMac ? refusedHere("it runs delta-test.sh past its own check for CI") : "needs a Mac" }, () => {
   prepare();
   const dist = release("0.2.51", "gpui", { channel: "stable", build: "152" });
   const old = join(dir, "delta-old", "Ardia.app", "Contents");
   mkdirSync(old, { recursive: true });
   writeFileSync(join(old, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleVersion</key><string>141</string><key>CFBundleShortVersionString</key><string>0.2.50</string></dict></plist>`);
-  const result = spawnSync("bash", [join(root, ".claude/skills/release/scripts/delta-test.sh"), dirname(old), dist, "0.2.51"], {
+  const bin = closedPath(join(dir, "delta-bin"), ["awk", "dirname", "git", "mktemp", "python3", "rm"]);
+  const result = spawnSync("/bin/bash", [join(root, ".claude/skills/release/scripts/delta-test.sh"), dirname(old), dist, "0.2.51"], {
     encoding: "utf8",
-    env: { ...process.env, GITHUB_ACTIONS: "true", SMOKE_REAL_IDENTITY: "1" },
+    env: { ...process.env, PATH: bin, GITHUB_ACTIONS: "true", SMOKE_REAL_IDENTITY: "1" },
     timeout: 60_000,
   });
   assert.equal(result.status, 0, result.stdout + result.stderr);

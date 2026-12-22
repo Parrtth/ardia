@@ -21,6 +21,7 @@ use super::adapters::DeviceDetails;
 use super::keys::{FileKeyStore, KeyStore};
 use super::store::{Durable, RealFs};
 use super::vault::{PlainFolders, Ubiquity, Vault};
+use super::vault_parallel::NextStep;
 use super::{SYNC_FOLDERS_UNSUPPORTED, SyncEngine, SyncPlatformPolicy, TurnOnError};
 
 pub(super) struct Mac {
@@ -1453,25 +1454,28 @@ fn folder_change_merges_into_longer_deadlines_and_parallel_decrypt_keeps_sorted_
         s.running = true;
         s.due = Some(now + Duration::from_secs(30));
     }
-    machine.engine.note_folder_changed();
+    let reported = [pstr(&folder.path().join("arrived.nns"))];
+    machine.engine.note_folder_changed_paths(&reported);
+    let far_due = now + Duration::from_secs(30);
     {
         let mut s = machine.engine.schedule.lock();
-        assert_eq!(s.next_wake, super::NextWake::WatchDebounce);
         s.finish_run(true, now, true);
-        assert_eq!(
-            s.due,
-            Some(now + Duration::from_millis(super::FOLDER_WATCH_DEBOUNCE_MS))
+        let soon = now + Duration::from_millis(super::FOLDER_WATCH_DEBOUNCE_MS);
+        assert!(matches!(s.next_step(now), NextStep::Wait(Some(due)) if due == soon));
+        assert!(
+            matches!(s.next_step(soon), NextStep::LookAtFolder(changed) if changed.paths.contains(&reported[0]))
         );
+        assert!(matches!(s.next_step(soon), NextStep::Wait(Some(due)) if due == far_due));
     }
-    let far_due = Instant::now() + Duration::from_secs(30);
-    machine.engine.schedule.lock().due = Some(far_due);
-    machine
-        .engine
-        .exclusively(false, || machine.engine.note_folder_changed());
-    let after = machine.engine.schedule.lock();
-    assert_eq!(after.next_wake, super::NextWake::None);
-    assert!(after.due.is_some_and(|due| due < far_due));
-    drop(after);
+    machine.engine.exclusively(false, || {
+        machine.engine.note_folder_changed_paths(&reported)
+    });
+    {
+        let mut s = machine.engine.schedule.lock();
+        assert!(matches!(s.next_step(now), NextStep::Wait(Some(due)) if due < far_due));
+        s.forget_wakes();
+        assert!(matches!(s.next_step(far_due), NextStep::Wait(None)));
+    }
 
     let vault_dir = tmp();
     let (_, vault) = vault_at(vault_dir.path(), 42);
@@ -1565,4 +1569,53 @@ fn timed_out_parallel_reads_stay_pending_and_keep_the_pull_unsettled() {
     assert_eq!(state.pending, 0);
     assert!(pull_settled(&state));
     assert_eq!(state.files.len(), ids.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn idle_cycles_and_reobserved_files_never_rewrite_the_sync_folder() {
+    use std::os::unix::fs::MetadataExt;
+    let (folder, a, b) = paired();
+    let profile = ProfileId::new("default");
+    open_win(&a.store, &profile, Some("https://a.example/"));
+    open_win(&b.store, &profile, Some("https://b.example/"));
+    for _ in 0..4 {
+        cycle(&[&a, &b]);
+    }
+    let files = folder_files(folder.path());
+    let touched = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for file in &files {
+        let handle = fs::File::options().write(true).open(file).unwrap();
+        handle.set_modified(touched).unwrap();
+    }
+    let fingerprint = || {
+        let mut seen: Vec<(PathBuf, u64, i64, i64, u64)> = folder_files(folder.path())
+            .into_iter()
+            .map(|path| {
+                let meta = fs::metadata(&path).unwrap();
+                (
+                    path,
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ino(),
+                )
+            })
+            .collect();
+        seen.sort();
+        seen
+    };
+    let settled = fingerprint();
+    assert!(!settled.is_empty());
+    let reported: Vec<String> = files.iter().map(|path| pstr(path)).collect();
+    for round in 0..12 {
+        let who = if round % 2 == 0 { &a } else { &b };
+        who.engine.note_folder_changed_paths(&reported);
+        who.engine.run_cycle_now(false, false);
+        assert_eq!(
+            fingerprint(),
+            settled,
+            "round {round} rewrote the sync folder"
+        );
+    }
 }

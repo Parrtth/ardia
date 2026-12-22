@@ -82,15 +82,24 @@ fn watch<V: gpui::Render + 'static>(
                 window.is_maximized() && !window.is_fullscreen(),
             );
         let mut bridge = app.bridge.lock();
-        if bridge.gpui.get(&id) == Some(&window.window_handle()) {
-            bridge.gpui_geometry.insert(
-                id.clone(),
-                WindowGeometry {
-                    frame,
-                    flags,
-                    display: None,
-                },
-            );
+        if bridge.gpui.get(&id) != Some(&window.window_handle()) {
+            return;
+        }
+        let look_changed = bridge.gpui_geometry.get(&id).is_some_and(|old| {
+            old.flags.is_zoomed() != flags.is_zoomed()
+                || old.flags.is_full_screen() != flags.is_full_screen()
+        });
+        bridge.gpui_geometry.insert(
+            id.clone(),
+            WindowGeometry {
+                frame,
+                flags,
+                display: None,
+            },
+        );
+        drop(bridge);
+        if look_changed {
+            app.wake();
         }
     };
     let _ = handle.update(cx, |_, window, cx| {
@@ -163,12 +172,14 @@ pub fn key_window_occlusion() -> Option<KeyWindowOcclusion> {
 }
 
 pub fn corner_sample(window: &gpui::Window) -> Option<CornerSample> {
-    Some(linux_corner_sample(
+    let mut sample = linux_corner_sample(
         window_handle_key(window),
         window.is_fullscreen(),
         window.is_maximized(),
         window.window_decorations(),
-    ))
+    );
+    sample.square_now |= ardia_ui::window::client_frame::desktop_shapes_windows();
+    Some(sample)
 }
 
 pub fn request_hidden_frame(_window: &mut gpui::Window) {}

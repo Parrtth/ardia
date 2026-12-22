@@ -46,7 +46,7 @@ process-wide-mutable-static crates/ardia-app/src/page_swipe/mod.rs page swipes i
 process-wide-mutable-static crates/ardia-app/src/plugins/official.rs verified official-plugin stamps by path, a disk-verification cache for the process
 process-wide-mutable-static crates/ardia-app/src/pointer_hold.rs pointer holds by window; input state, candidate for control_scope::PerScope
 process-wide-mutable-static crates/ardia-app/src/power_up/mod.rs the power-up animation player and its rendering worker, one renderer per process
-process-wide-mutable-static crates/ardia-app/src/screen_capture/macos.rs screen-capture sources cached from the system
+process-wide-mutable-static crates/ardia-app/src/screen_capture/mod.rs screen-capture sources cached from the system
 process-wide-mutable-static crates/ardia-app/src/scripting/mac.rs the Apple Event command queue, one handler per process
 process-wide-mutable-static crates/ardia-app/src/scroll_zoom.rs the ⌘-scroll zoom in flight and tabs the user zoomed; input state, candidate for control_scope::PerScope
 process-wide-mutable-static crates/ardia-app/src/scroll_zoom/macos.rs trackpad classification cached by system-wide HID sender ID across windows
@@ -57,6 +57,7 @@ process-wide-mutable-static crates/ardia-app/src/system_permissions/mod.rs wheth
 process-wide-mutable-static crates/ardia-app/src/tab_lifecycle.rs why a menu Sleep Tab was kept, for telemetry; candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/telemetry/mod.rs the telemetry watch follower and its notice subscription for the running coordinator; candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/telemetry_events.rs launch marks, hang, page-gone and main-work tallies of this process run, and a weak handle to the reporting coordinator
+process-wide-mutable-static crates/ardia-app/src/telemetry_events/suggest.rs search suggestion tallies of this process run, moved out of telemetry_events.rs
 process-wide-mutable-static crates/ardia-app/src/telemetry_snapshot.rs the latest state snapshot for the settings-snapshot event; candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/text_services.rs the macOS text-services command channel, one services provider per process
 process-wide-mutable-static crates/ardia-app/src/linux_update_kind.rs the program an installed Linux update relaunches, read by the shutdown path on its own thread, one updater per process
@@ -90,4 +91,4 @@ no-pointer-address-map-key crates/ardia-webkit/src/notification_workers/macos.rs
 process-wide-mutable-static crates/ardia-app/src/dev_hot_tokens/macos.rs one debug-only dev-tokens.json watcher per process
 process-wide-mutable-static crates/ardia-app/src/dev_hot_tokens/mod.rs the debug-only relay feeds the process-wide ardia_theme::dev_tokens store
 no-raw-color-literal crates/ardia-shell/src/style.rs the plugin class compiler maps the CSS keywords white and black and the shadow-* presets to fixed colors; they are plugin author vocabulary, not Ardia chrome, until shadow-* resolves through ardia_theme::tokens::shadow
-no-raw-duration crates/ardia-ui/src/sidebar/tile_transition.rs the pinned tile hand-off times its drain, fill and fades per cell; they move onto duration tokens once the hand-off curve is tuned against Dia captures
+no-clone-to-compare crates/ardia-ui/src/window/active_switch.rs same_apart_from_active moves to a field-by-field BrowserWindow compare (#12441)

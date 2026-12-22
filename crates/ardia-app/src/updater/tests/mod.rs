@@ -218,7 +218,8 @@ fn pure_update_policy_helpers() {
     }
     for (url, key, valid) in [
         ("https://ardia.dev/appcast.xml", "key", true),
-        (" http://x/appcast.xml ", "key", true),
+        (" http://127.0.0.1:1/appcast.xml ", "key", true),
+        ("http://x/appcast.xml", "key", false),
         ("https://ardia.dev/appcast.xml", " ", false),
         ("file:///appcast.xml", "key", false),
         ("", "key", false),

@@ -62,7 +62,15 @@ Issue #717. Config files and themes are `spec/config.md`; page scripting over CD
   refused (a `{"id": null, "error": {"code": "refused", …}}` line, then close) when you choose Don't Allow, after 60 s,
   when nobody can see the question (no window on screen, or a background instance), or when control goes off; it's
   dropped without a word if the program leaves. After Don't Allow or a timeout the same program is refused without
-  asking for 30 s, and its other pending asks end with it. A grant checks every other waiting ask it lets in the same
+  asking for 30 s, and its other pending asks end with it; after a timeout each refusal says how many seconds are left.
+  A question that goes away unanswered refuses the program at once and never counts as a yes, and Ardia doesn't show it
+  again. If its window closed, the same 30 s apply. If another question took its place, the program may ask again right
+  away, but only once in a row; the next time the 30 s apply. The same waits apply
+  to a program that can only be allowed once. On Linux, where a window draws one question at a time, a program's question isn't shown over
+  one that is already open; the program hears that Ardia is asking something else, and the
+  rule for a question that lost its place applies. After two Don't Allow answers within a minute for programs
+  run by the same tool, such as `python3`, Ardia waits 30 s before it asks about that tool again and says so; an Allow
+  Once starts the count over. A grant checks every other waiting ask it lets in the same
   way as the one answered. At most 8 connections wait and 8 identity look-ups run at once (counted until each look-up returns,
   across stop and start); one that takes over 10 s is refused. When the JS bridge changes (a reload), its open asks
   end and Ardia takes their sheets away natively.
@@ -78,7 +86,12 @@ Issue #717. Config files and themes are `spec/config.md`; page scripting over CD
   `/proc/<pid>/exe` itself, so it hashes the inode the process runs rather than whatever the path names now, and keeps
   the hash only when that file is a regular, linked file of at most 512 MiB that didn't change while it was read, its
   path still names that same file afterwards and the process is still the one that connected. So a file changed or
-  swapped on disk can't borrow an approval, and Allow for 30 Minutes and Always Allow work as on macOS. A deleted,
+  swapped on disk can't borrow an approval, and Allow for 30 Minutes and Always Allow work as on macOS. A plugin
+  update moves the official command to a new version folder (`ProgramsV3/<plugin>/<version>/…`), so its path changes;
+  an approval saved for the old folder still lets it in when the file hashes the same, the plugin and the path inside
+  the version folder match, and the plugin's `current` link names the folder it now runs from
+  (`control_peer::carries_over`; macOS keys an unsigned program by cdhash and path the same way, so the rule applies
+  there too). The grant stays under the saved key, so removing that approval still ends it. A deleted,
   replaced or in-memory executable, one the user can't read, the app's own install, and a program that acts for
   others (a shell, `env`, `busybox` or `toybox`; an interpreter such as `python3`, `python3.13t`, `node`, `perl`,
   `osascript` or `dotnet` whatever its version or ABI suffix; a code host such as `gdb`, `lldb`, `valgrind`,
@@ -212,6 +225,11 @@ bookmark searches) and their fixed page title.
   tookMs}`: names a known bot challenge on the tab (reCAPTCHA, hCaptcha, Cloudflare Turnstile or interstitial,
   GeeTest, Arkose) without touching it, so the agent can hand that tab over with `tabs.handoff`
   (`spec/control-socket.md` › Seeing a bot challenge).
+- `tabs.clone` `{"tab"?, "background"?, "preserveState"?, "session"?, "untilDisconnect"?}` → `{tabId, windowId, url,
+  title, background, sourceTabId, preserved, session, untilDisconnect, tab}`: forks the person's tab into a background
+  copy the agent owns (same profile, container and cookies, history, session storage and scroll) without moving focus;
+  `tabs.closeClone` `{"tab", "session"?}` closes only that copy and refuses every other tab (`spec/control-socket.md` ›
+  Forking a tab into a background clone).
 
 ### Tabs and groups
 

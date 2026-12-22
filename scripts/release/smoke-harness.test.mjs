@@ -19,13 +19,13 @@ function stubs(dir, openBody) {
   return bin;
 }
 
-function openUntilSeen(dir, bin, extra = "") {
+function openUntilSeen(dir, bin, extra = "", more = {}) {
   const requests = join(dir, "requests.log");
   const output = join(dir, "app.log");
   const result = spawnSync(
     "bash",
     ["-c", `set -euo pipefail; enable -n kill; . ${JSON.stringify(harness)}; seen="$(open_until_seen /Apps/Test.app ${JSON.stringify(join(dir, "home"))} http://127.0.0.1:1/set /set ${JSON.stringify(requests)} ${JSON.stringify(output)} /usr/bin/true ${extra})"; echo "after: $seen"`],
-    { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, OPEN_UNTIL_SEEN_SECONDS: "2", REQUESTS: requests } },
+    { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, OPEN_UNTIL_SEEN_SECONDS: "2", REQUESTS: requests, ...more } },
   );
   return { ...result, output };
 }
@@ -43,6 +43,23 @@ test("a page that never loads leaves the caller running, with a note, instead of
 test("a page that loads is returned with its cookies", () => {
   const dir = mkdtempSync(join(tmpdir(), "smoke-harness-"));
   const result = openUntilSeen(dir, stubs(dir, 'printf "/set cookie=a=1\\n/seen/set cookie=a=1\\n" >> "$REQUESTS"'));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "after: /set cookie=a=1");
+});
+
+test("an app that must also ask its update feed isn't quit before it did", () => {
+  const dir = mkdtempSync(join(tmpdir(), "smoke-harness-"));
+  const bin = stubs(dir, '{ printf "/set cookie=a=1\\n/seen/set cookie=a=1\\n" >> "$REQUESTS"; sleep 1.5; printf "/gpui/appcast.xml asked\\n" >> "$REQUESTS"; } >/dev/null 2>&1 &');
+  writeFileSync(join(bin, "pgrep"), `#!/bin/sh\ncp "$REQUESTS" ${JSON.stringify(join(dir, "at-quit.log"))}\nexit 1\n`);
+  const result = openUntilSeen(dir, bin, "", { OPEN_UNTIL_ALSO_ASKED: "/gpui/appcast.xml", OPEN_UNTIL_ALSO_ASKED_SECONDS: "20" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "after: /set cookie=a=1");
+  assert.match(readFileSync(join(dir, "at-quit.log"), "utf8"), /^\/gpui\/appcast\.xml asked$/m);
+});
+
+test("an app that never asks its update feed is quit after the wait, and the page still counts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "smoke-harness-"));
+  const result = openUntilSeen(dir, stubs(dir, 'printf "/set cookie=a=1\\n/seen/set cookie=a=1\\n" >> "$REQUESTS"'), "", { OPEN_UNTIL_ALSO_ASKED: "/gpui/appcast.xml", OPEN_UNTIL_ALSO_ASKED_SECONDS: "1" });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), "after: /set cookie=a=1");
 });

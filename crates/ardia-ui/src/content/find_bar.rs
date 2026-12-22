@@ -31,7 +31,6 @@ pub fn find_font() -> f32 {
     crate::primitives::tokens::type_size::title()
 }
 pub const FIND_PLACEHOLDER: &str = "Find on Page";
-pub const FIND_APPEAR: Duration = crate::window::overlay_stage::APPEAR;
 const BUTTON_BOX: f32 = icon_button::L.box_size;
 const INLINE_WIDTH: f32 = 264.;
 const ACTION_ROW: f32 = BUTTON_BOX + space::XXS;
@@ -355,7 +354,12 @@ fn find_row(
     let (size, gap, right, height) = if replace {
         (14., space::XS, space::S, REPLACE_HEIGHT)
     } else {
-        (15., space::XXS, space::XS, FIND_HEIGHT)
+        (
+            15.,
+            space::XXS,
+            ardia_theme::tokens::centered_inset(FIND_HEIGHT, BUTTON_BOX),
+            FIND_HEIGHT,
+        )
     };
     let field = div()
         .flex()

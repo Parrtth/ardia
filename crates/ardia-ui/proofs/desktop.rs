@@ -29,6 +29,9 @@ mod viewport_focus;
 #[path = "../src/sidebar/drag/pane_order.rs"]
 mod pane_order;
 
+#[path = "../src/sidebar/drag/window_tables.rs"]
+mod window_tables;
+
 #[path = "../../ardia-app/src/acted_full_screen.rs"]
 mod acted_full_screen;
 
@@ -78,3 +81,9 @@ impl<T> WindowMap<T> {
         self.0.get_or_insert_default()
     }
 }
+
+#[path = "../../ardia-engine/src/events/loss.rs"]
+mod loss;
+
+#[path = "../../ardia-app/src/plugins/v3/bridge_pending.rs"]
+mod bridge_pending;

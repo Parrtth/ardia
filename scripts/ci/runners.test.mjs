@@ -3,7 +3,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import YAML from "yaml";
+import { requirePackage } from "../lib/packages.cjs";
+
+const YAML = requirePackage("yaml");
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const WORKFLOWS = join(REPO, ".github/workflows");
@@ -15,8 +17,9 @@ const BLACKSMITH_ALLOWED = {
     "pr-mac": "blacksmith-12vcpu-macos-27",
     keepalive: "blacksmith-2vcpu-ubuntu-2404",
     "main-tree": "blacksmith-32vcpu-ubuntu-2404",
-    "main-mac": "blacksmith-12vcpu-macos-27",
+    "main-mac": "blacksmith-6vcpu-macos-27",
   },
+  "engine-pgo.yml": { build: ["blacksmith-32vcpu-ubuntu-2404", "blacksmith-12vcpu-macos-27"] },
   "engine-seed-mac.yml": { chunk: "blacksmith-12vcpu-macos-27" },
   "engine-series-base.yml": { "pack-linux": "blacksmith-32vcpu-ubuntu-2404", "pack-mac": "blacksmith-12vcpu-macos-27" },
   "engine-seed-tree.yml": { chunk: "blacksmith-32vcpu-ubuntu-2404" },
@@ -31,7 +34,7 @@ const BLACKSMITH_ALLOWED = {
   "mobile-core.yml": {
     xcframework: "blacksmith-6vcpu-macos-27",
   },
-  "ios-release.yml": { release: "blacksmith-12vcpu-macos-27" },
+  "ios-release.yml": { release: "blacksmith-6vcpu-macos-27" },
   "linux.yml": {
     "gpui-x64": ["blacksmith-16vcpu-ubuntu-2404", "blacksmith-8vcpu-ubuntu-2404"],
     "gpui-arm64": "blacksmith-16vcpu-ubuntu-2404-arm",
@@ -177,7 +180,15 @@ test("Mac release signing and packaging stay on free GitHub macOS runners", () =
     assert.deepEqual(runnerLabels(jobs[id]), ["blacksmith-12vcpu-macos-27"]);
     assert.equal(jobs[id].env.ARDIA_DEFER_SIGNING, "1");
   }
-  for (const id of ["sign-package", "intel-sign-package", "appcast-deltas"]) assert.deepEqual(runnerLabels(jobs[id]), ["macos-26"]);
+  for (const id of ["sign-package", "intel-sign-package", "appcast-deltas", "intel-appcast-deltas"]) assert.deepEqual(runnerLabels(jobs[id]), ["macos-26"]);
+});
+
+test("iOS release builds on 6-vCPU Blacksmith and offloads App Store Connect upload to free macos-26", () => {
+  const { jobs } = YAML.parse(readFileSync(join(WORKFLOWS, "ios-release.yml"), "utf8"));
+  assert.deepEqual(runnerLabels(jobs.release), ["blacksmith-6vcpu-macos-27"]);
+  assert.deepEqual(runnerLabels(jobs.upload), ["macos-26"]);
+  assert.deepEqual(allowedLabels(BLACKSMITH_ALLOWED, "ios-release.yml", "upload"), []);
+  assert.deepEqual(runnerLabels(jobs["wait-upload"]), ["ubuntu-24.04"]);
 });
 
 test("the land gate and the bots never run on a paid runner", () => {
@@ -203,5 +214,15 @@ test("a runner chosen by an expression is read as each label it can pick", () =>
 test("no workflow routes jobs to Boat or reads its settings", () => {
   for (const name of readdirSync(WORKFLOWS).filter((file) => file.endsWith(".yml"))) {
     assert.ok(!/boat/i.test(readFileSync(join(WORKFLOWS, name), "utf8")), `${name} still mentions Boat`);
+  }
+});
+
+test("every allowlisted Blacksmith runner label is documented in ci-runners.md and optimize-ci reference.md", () => {
+  const labels = [...new Set(Object.values(BLACKSMITH_ALLOWED).flatMap((jobs) => Object.values(jobs).flat()))].sort();
+  for (const docPath of [".agents/guides/ci-runners.md", ".agents/skills/optimize-ci/reference.md"]) {
+    const text = readFileSync(join(REPO, docPath), "utf8");
+    for (const label of labels) {
+      assert.ok(text.includes(`\`${label}\``), `${docPath} must document allowlisted runner ${label}`);
+    }
   }
 });

@@ -14,11 +14,15 @@ pub(crate) mod contrast_portal;
 pub(crate) mod control_peer;
 #[path = "../system_contrast/desktop.rs"]
 pub(crate) mod desktop_contrast;
+#[path = "../control_doorbell/unix/linux.rs"]
+pub(crate) mod doorbell_admission;
 #[cfg(test)]
 #[path = "../control_doorbell/tests/linux.rs"]
 mod doorbell_tests;
 #[path = "../library_actions/unix/linux.rs"]
 pub(crate) mod file_rename;
+#[path = "../global_hotkey/linux.rs"]
+pub(crate) mod global_hotkey;
 #[cfg(test)]
 #[path = "../host_window/linux_tests.rs"]
 mod host_window_tests;
@@ -33,6 +37,8 @@ mod legacy_install_tests;
 pub(crate) mod linux_hosts;
 #[path = "../system_probe/linux_login.rs"]
 pub(crate) mod linux_login;
+#[path = "../menu_bridge/linux.rs"]
+pub mod native_menu;
 #[path = "../native_messaging/linux/platform.rs"]
 pub(crate) mod native_messaging;
 #[cfg(test)]
@@ -57,6 +63,9 @@ pub(crate) mod plugin_socket;
 mod popup_host;
 #[path = "../premain/linux.rs"]
 pub(crate) mod premain;
+#[cfg(test)]
+#[path = "private_bus.rs"]
+pub(crate) mod private_bus;
 #[path = "../plugins/v3/inspector/proc_stats/linux.rs"]
 pub(crate) mod proc_stats;
 #[cfg(test)]
@@ -71,10 +80,16 @@ mod program_launcher_tests;
 pub(crate) mod program_layout;
 #[path = "../relaunch/linux.rs"]
 pub(crate) mod relaunch;
+#[path = "../relaunch/environment.rs"]
+mod relaunch_environment;
 #[path = "../plugins/v3/safe_mode/platform.rs"]
 pub(crate) mod safe_mode;
+#[path = "../screen_capture/linux.rs"]
+pub(crate) mod screen_capture;
 #[path = "../system_setup/linux.rs"]
 pub(crate) mod setup_driver;
+#[path = "../shell/linux.rs"]
+pub(crate) mod shell_backend;
 #[cfg(test)]
 #[path = "../spawn/linux_tests.rs"]
 mod spawn_tests;
@@ -100,12 +115,26 @@ pub mod linux_updates;
 
 pub(crate) mod launch {
     pub use super::{linux_update_kind, linux_updates};
-    pub use crate::boot::platform::*;
+    pub use crate::platform::boot::*;
 }
 
 pub(crate) const DESKTOP_OS: Option<ardia_platform::OsKind> = Some(ardia_platform::OsKind::Linux);
 
 pub(crate) use contrast_portal::follow as observe_contrast;
-pub(crate) use plugin_exchange::publish_staged;
+pub(crate) use plugin_exchange::{discard_staged, publish_staged};
 
 pub(crate) use crate::linux_update_kind::take_relaunch as take_update;
+
+pub(crate) use crate::relaunch::RelaunchFlags as UpdateFlags;
+
+pub(crate) fn update_flags(config: &crate::coordinator::CoordinatorConfig) -> UpdateFlags {
+    config.relaunch_flags.clone()
+}
+
+#[path = "../updater"]
+pub mod updater {
+    #[path = "desktop/active.rs"]
+    pub(crate) mod platform;
+
+    include!("../updater/mod.rs");
+}

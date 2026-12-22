@@ -184,6 +184,7 @@ impl Little {
 fn an_app_link_clicked_in_little_ardia_asks_there_and_cancel_and_open_answer_it(
     cx: &mut TestAppContext,
 ) {
+    let _threads = crate::test_fixtures::AppThreads::may_wake_windows(cx);
     let _motion = SteppedMotion::start();
     let little = Little::open(cx);
     assert!(!little.shows(cx, "site-external-app-prompt"));
@@ -214,6 +215,7 @@ fn an_app_link_clicked_in_little_ardia_asks_there_and_cancel_and_open_answer_it(
 fn an_ask_left_open_when_little_ardia_hands_its_tab_over_waits_in_the_browser_window(
     cx: &mut TestAppContext,
 ) {
+    let _threads = crate::test_fixtures::AppThreads::may_wake_windows(cx);
     let _motion = SteppedMotion::start();
     let little = Little::open(cx);
     let browser = little.open_browser_window(cx);
@@ -248,6 +250,7 @@ fn an_ask_left_open_when_little_ardia_hands_its_tab_over_waits_in_the_browser_wi
 
 #[gpui::test]
 fn escape_from_the_page_keeps_little_ardia_open_while_its_ask_waits(cx: &mut TestAppContext) {
+    let _threads = crate::test_fixtures::AppThreads::may_wake_windows(cx);
     let _motion = SteppedMotion::start();
     let little = Little::open(cx);
     little.link_asks(cx, "x-escape");
@@ -291,10 +294,64 @@ fn escape_from_the_page_keeps_little_ardia_open_while_its_ask_waits(cx: &mut Tes
     );
 }
 
+fn escape_from_another_thread(little: &Little) -> Option<bool> {
+    let (sent, answer) = std::sync::mpsc::channel();
+    let app = Arc::clone(&little.app);
+    let window = little.little.clone();
+    std::thread::spawn(move || {
+        let _ = sent.send(app.handle_unclaimed_escape_in_window(window));
+    });
+    answer.recv_timeout(Duration::from_secs(5)).ok()
+}
+
+#[gpui::test]
+fn the_pages_escape_closes_little_ardia_without_waiting_on_a_busy_bridge(cx: &mut TestAppContext) {
+    let _threads = crate::test_fixtures::AppThreads::may_wake_windows(cx);
+    let _motion = SteppedMotion::start();
+    let little = Little::open(cx);
+    little.link_asks(cx, "x-busy");
+    assert!(little.shows(cx, "site-external-app-prompt"));
+    let busy = little.app.bridge.lock();
+    let answer = escape_from_another_thread(&little);
+    drop(busy);
+    assert_eq!(
+        answer,
+        Some(true),
+        "the page's Escape is answered at once while the bridge is busy, never blocked on it"
+    );
+    settle(&little.app, cx);
+    assert!(
+        little
+            .app
+            .store()
+            .snapshot()
+            .window(little.little.as_str())
+            .is_some(),
+        "the deferred check still keeps Little Ardia open while its ask waits"
+    );
+
+    little.press(cx, "external-app-cancel");
+    let busy = little.app.bridge.lock();
+    let answer = escape_from_another_thread(&little);
+    drop(busy);
+    assert_eq!(answer, Some(true));
+    settle(&little.app, cx);
+    assert!(
+        little
+            .app
+            .store()
+            .snapshot()
+            .window(little.little.as_str())
+            .is_none(),
+        "with no ask waiting, the Escape taken on a busy bridge closes Little Ardia once it is free"
+    );
+}
+
 #[gpui::test]
 fn the_pages_escape_closes_little_ardia_once_back_hides_its_ask_behind_a_new_tab(
     cx: &mut TestAppContext,
 ) {
+    let _threads = crate::test_fixtures::AppThreads::may_wake_windows(cx);
     let _motion = SteppedMotion::start();
     let little = Little::open(cx);
     little.link_asks(cx, "x-hidden");

@@ -58,6 +58,33 @@ fn a_hidden_instance_cancels_its_pickers_instead_of_showing_them() {
     assert_eq!(block_on(reply), Ok(Ok(None)));
 }
 
+fn asked_files(app: &AppCoordinator) -> Vec<(Option<WindowId>, bool)> {
+    app.take_effects()
+        .into_iter()
+        .filter_map(|effect| match effect {
+            ShellEffect::ChooseFilesToOpen { window, private } => Some((window, private)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn open_file_asks_the_shell_for_files_and_not_the_engine() {
+    let app = app(false);
+    let window = WindowId::new("w");
+    app.choose_files_to_open(Some(window.clone())).unwrap();
+    assert_eq!(asked_files(&app), [(Some(window), false)]);
+    app.run_command("openFile", None).unwrap();
+    assert_eq!(asked_files(&app).len(), 1);
+}
+
+#[test]
+fn a_hidden_instance_says_why_open_file_shows_nothing() {
+    let app = app(true);
+    assert!(app.choose_files_to_open(None).is_err());
+    assert!(asked_files(&app).is_empty());
+}
+
 #[test]
 fn a_confirmation_asked_by_window_id_shows_a_prompt_and_waits_for_it() {
     let app = app(false);
@@ -154,4 +181,30 @@ fn a_hidden_instance_answers_window_confirmations_without_a_prompt() {
             .any(|effect| matches!(effect, ShellEffect::Confirm(_)))
     );
     assert_eq!(block_on(reply), Ok(true));
+}
+
+#[test]
+fn a_question_nobody_waits_for_any_more_is_withdrawn() {
+    let app = app(false);
+    let question = ardia_ui::Confirmation {
+        title: "Remove?".to_owned(),
+        message: String::new(),
+        confirm: "Remove".to_owned(),
+        destructive: true,
+    };
+    let reply = app.ask_in_window_seen(&WindowId::new("w"), question);
+    let id = app
+        .take_effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            ShellEffect::Confirm(request) => Some(request.id),
+            _ => None,
+        })
+        .expect("a question for the shell");
+    app.poll_parked();
+    assert!(app.confirm_wanted(id));
+    drop(reply);
+    app.poll_parked();
+    assert!(!app.confirm_wanted(id));
+    block_on(app.confirm_unwanted(id));
 }

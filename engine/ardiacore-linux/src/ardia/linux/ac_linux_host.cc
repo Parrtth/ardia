@@ -45,10 +45,11 @@
 #include "ardia/linux/ac_linux_credential_service.h"
 #include "ardia/linux/ac_linux_credentials.h"
 #include "ardia/linux/ac_linux_live_service.h"
-#include "ardia/linux/ac_linux_search_engines.h"
 #include "ardia/linux/ac_linux_sync_service.h"
 #include "ardia/linux/ac_linux_desktop_core.h"
 #include "ardia/desktop/ac_desktop_platform.h"
+#include "ardia/desktop/ac_desktop_search_engine_policy.h"
+#include "ardia/desktop/ac_desktop_search_engines.h"
 #include "ardia/linux/ac_linux_hardware.h"
 #include "ardia/linux/ac_linux_dialog_views.h"
 #include "ardia/linux/ac_linux_document_service.h"
@@ -166,6 +167,8 @@
 #include "chrome/browser/ardia/ac_cli_visible_tabs.h"
 #include "chrome/browser/ardia/public/ac_engine.h"
 #include "chrome/browser/ardia/ac_container_partitions.h"
+#include "chrome/browser/ardia/ac_profile_deletion.h"
+#include "chrome/browser/chrome_browser_main.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/devtools/devtools_contents_resizing_strategy.h"
 #include "chrome/browser/devtools/devtools_window.h"
@@ -8328,8 +8331,13 @@ void ShellHostView::Invoke(
     return std::move(done).Run(true, base::Value());
   }
   if (method == "search.setEngineName") {
-    const std::optional<std::string> error = ardiacore::SetLinuxDefaultSearchEngine(
-        ArgumentString(values, 0), ArgumentString(values, 1), ArgumentString(values, 2));
+    ardiacore::desktop_search_engines::Request request{
+        ArgumentString(values, 0), ArgumentString(values, 1), ArgumentString(values, 2)};
+    if (auto error = ardiacore::desktop_search_engines::ValidateLegacyLengths(request)) {
+      return std::move(done).Run(false, base::Value(*error));
+    }
+    const std::optional<std::string> error = ardia::desktop::SetDesktopDefaultSearchEngine(
+        std::move(request.name), std::move(request.keyword), std::move(request.url));
     if (error) return std::move(done).Run(false, base::Value(*error));
     return std::move(done).Run(true, base::Value());
   }
@@ -9044,6 +9052,11 @@ Presenter* FindPresenter(content::WebContents* source) {
   return nullptr;
 }
 
+}
+
+void AddLinuxParts(ChromeBrowserMainParts* parts) {
+  parts->AddParts(std::make_unique<ProfileDeletionParts>(
+      ardiacore::LinuxProfileDeletionHost()));
 }
 
 void PrepareLinuxHost() {

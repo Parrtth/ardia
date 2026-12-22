@@ -106,8 +106,19 @@ Storage
 - The database is `Application Support/Core`, file protection `completeUntilFirstUserAuthentication`, and included in
   backups. `Application Support/Sync` uses the same protection and is excluded from backups. `CorePaths.prepare` sets
   both.
-- Tab snapshots and other caches live in `Caches`. Private tabs, history and downloads are never written to disk.
-  `Documents` holds only Downloads.
+- Tab snapshots and other caches live in `Caches`. Private tabs and history are never written to disk.
+  `Documents` holds only Downloads. Incognito downloads go to `tmp/PrivateDownloads/<session>`, out of Files, and are
+  deleted when the private session ends and at the next launch.
+- Clear Data on Exit (`ClearOnLeaving`) runs when the scene enters the background, never on `inactive` (Control Center,
+  the app switcher). It removes open, archived and Incognito tabs in every space, their groups, saved page state and
+  pictures, history, all website data, cached icons, Night Shade's list of dark sites, and the tabs in widgets, Spotlight
+  and Siri. It keeps bookmarks, the Reading List, downloads, passwords, per-site choices and settings. The rules and the
+  `privacy.clearDataOnExitPending` mark live in the Rust core (`ardia-browsing-core/src/exit_clear.rs`, `ClearOnExit`):
+  the mark is set while Ardia is in use and goes only when every part succeeded with no return in between. A launch that
+  finds it clears in `CoreRuntime.open` before the core is installed, so no tab can show, for at most 15 seconds.
+  Coming back stops a clear that is still running, so it never deletes what the new visit opens, and the next exit
+  finishes it. A video in Picture in Picture holds the clear off until the next exit or launch. A new store of tab or
+  history data must be added to `LiveServices.forgetStoredBrowsing`.
 - Keychain items are `ThisDeviceOnly`, not synchronizable, and use the data-protection keychain. `KeychainItem.write`
   updates in place and falls back to add.
 - A locked store waits for protected data. A damaged store is set aside once (`CoreClient.setAsideAndReopen`) and
@@ -148,21 +159,23 @@ App identity
   `crates/ardia-mobile-store/src/legacy.rs` tests and `ArdiaRuntimeTests/LegacyImportTests.swift` hold a live WAL
   connection open, import twice, reset a damaged native store, and compare bytes, inode, mtime and the folder listing.
 - The Expo pairing in `Sync/sync.json` is only read (`LegacySyncPairing.swift`). The device id, folder bookmark,
-  subfolder and `chainSeen` carry over, and the existing sync key is reused. The SHA-256 of the handled bytes goes to
+  subfolder and `chainSeen` carry over, and the existing sync key is reused until the next sync start seals it behind
+  Face ID and deletes Expo's readable copy, so a reinstalled Expo build has to pair again. The SHA-256 of the handled bytes goes to
   `sync.expo-handled`, so the same file is never carried over twice. If the key or folder is gone, the old device id
   goes on a retire list and Settings asks the user to connect again. `LegacySyncPairingTests` proves `sync.json`
   keeps its bytes, inode and mtime through every outcome.
 - Saved passwords use their own Keychain accounts (`native-state`, `native-key`). The Expo `state` item is read only
   until the native app first writes its own, and nothing writes or deletes the Expo accounts.
-- Reinstalling the Expo build has to bring the user's data back. Keep that true.
+- Reinstalling the Expo build has to bring the user's data back, except the sync pairing (see above). Keep that true.
 
 Sync
 - The wire format matches the Mac exactly, including the iPhone's `pws:` writes. `ardia-mobile-sync` tests run every
   vector in both directions against the Mac's Rust engine and the TypeScript folder.
 - The clock lead rule is shared by Rust (`ardia-sync-merge/src/hlc.rs`, `scope.rs`) and TypeScript
-  (`packages/sync/src/hlc.ts`, `ingest.ts`). A stamp more than `MOST_CLOCK_LEAD` (30 days) ahead of the local clock
-  is refused like a malformed stamp. Its record stays unapplied and is retried each cycle. The clock never observes
-  it, and compaction drops tombstones stamped beyond the lead. Change both sides together.
+  (`packages/sync/src/hlc.ts`, `scope.ts`). A stamp more than `MOST_CLOCK_LEAD` (30 days) ahead of the local clock
+  stays unapplied. The file becomes eligible for retry when the stamp enters range or the replica reloads.
+  Malformed stamps wait until reload. The clock ignores both, and compaction drops tombstones stamped beyond
+  the lead. Change both sides together.
 - Spaces belong to the Mac and are read-only on the phone. Bookmarks are add-only: the phone queues a SaveBookmark
   outbox item and never edits, moves or deletes.
 - Not in this pass: Google Drive transport and compaction on the phone.
@@ -170,10 +183,17 @@ Sync
 UI
 - WKWebView, one per tab, hosted through UIKit in `ArdiaWeb/Host`. Unloaded tabs keep their interaction state and a
   snapshot.
-- On any screen with a side safe area (the closed Duo's strip, and every iPhone on its side beside the camera) the
-  page lays out inside the safe area and draws its background and overflow into the margin, as Safari does (#4640).
-  `PageSideInsets` switches the scroll view to `.always` only there and takes the safe top and bottom back out of
-  `contentInset`, so the top and bottom stay where they were. Upright iPhones keep `.never`.
+- On every screen, `PageSideInsets` keeps the web view's scroll view on `.always` so UIKit folds both side safe
+  areas (#4640) and software keyboard overlap into `adjustedContentInset` alongside `obscuredContentInsets`.
+  `contentInset.top` subtracts `safeAreaInsets.top` from the wanted top clearance so the top clears the status bar
+  or Duo toolbar exactly once, and `contentInset.bottom` stays `0` so keyboard insets are never clipped or offset.
+  The exception is a page moving to or from Tabs, or during a bar swipe (`heldInsets`): its safe area shrinks as its
+  top moves down the screen, and following it scrolls the page, so the insets stay fixed on `.never` until the page is
+  at rest (#13310, #14014). In landscape nothing is held: there is no top band to lose, and the sides need `.always`.
+- Stack puts the tab you used last on top, and bar swipes follow the same order, ignoring tab groups (`stack_order` in
+  the shared core). `DeckModel` reads that order each time Tabs opens and keeps it until the next time, so picking a tab
+  never reshuffles the cards on screen (#12910). Closing the current tab there makes the card under it current. Grid,
+  keyboard tab switching and the Duo sidebar use the fixed tab order (#13307).
 - The search morph is the system Liquid Glass morph (`glassEffectID` in a `GlassEffectContainer`). The UIKit
   SearchStage animation was not ported.
 - Glass Clarity is a slider from Frosted (0) to Clear (1) in hundredths, like Expo, and the stored value is kept as is.
@@ -188,7 +208,7 @@ UI
   Settings search field and the main search bar agree. A result's route is `setting:<name>`; opening it pushes the
   item's page, scrolls to the row and flashes it once. `SettingsItemTests` fails when a page gains a raw `Toggle` or
   `Picker`; rows that are not app settings (per-site, rule editors, lists) stay in its `unindexedControls` baseline.
-- Archive Inactive Tabs defaults to Never.
+- Archive Inactive Tabs is saved but never runs (#13832). Its default has to become Never (#11137) before it does.
 - Keep Playing in the Background defaults on. WebKit owns audio playback under the app's `audio` background mode.
   Leave the native audio session to voice search and Talk to Me. Setting its category to playback did not prevent
   WebKit from pausing inline video before the page went hidden (#4751). When Ardia resigns active, the isolated
@@ -239,7 +259,17 @@ Security (every external input is untrusted)
   in `ardia-omnibox`. Typed or pasted `data:`, `blob:` and `file:` are blocked at the top level, and `javascript:`
   is blocked everywhere.
 - An unsigned `ardia://open` is external input. Unsigned links downgrade voice and Incognito to a plain search and
-  never auto-submit. Private tabs refuse the `ardia:` scheme.
+  never auto-submit, and cannot restore an archived tab or read the outbox. Private tabs refuse the `ardia:` scheme.
+- Widget and intent links carry `sig`, an HMAC-SHA256 over host, path and query with the app group key
+  `link-signing-key`. The old bare `key=` file is deleted on load, so links signed with it count as unsigned.
+- Widget titles, hosts and site icons are `privacySensitive`, so the Lock Screen and StandBy redact them while the
+  iPhone is locked.
+- Site icons come from the site itself (`FaviconLoader`), never a third party. `Favicon` takes `isPrivate` with no
+  default. Incognito requests and stores no icon and shows one only if a regular tab already loaded it. The core sends
+  `IconsUnlisted` after every history delete, and both phones then drop the stored icons `History.listed_icons` no
+  longer lists. It must list every row that draws a `Favicon`, so add new kinds of rows there. Icons and
+  Reader images load only through `PageImageFetcher`, which allows public addresses on every redirect and DNS answer and
+  caps sizes. `FaviconLoaderTests` fails on `URLSession.shared`, `AsyncImage` or a new file that opens a `URLSession`.
 - Pasted and fetched sizes are capped. Research fetches check the resolved IP.
 - `ardiaMedia` and the password scripts run in isolated content worlds. Password fill is main frame only, https
   only, origin checked, fills on tap, and is off in private tabs.
@@ -268,9 +298,16 @@ always the replacement identity.
   update its status in `spec/feature-matrix.json` and run `node scripts/parity-check.mjs`.
 - `scripts/release-ios <build> [--version] [--unsigned | --no-upload | --development [--lab]] [--no-default-browser]`
   takes the Expo script's arguments and runs its checks, plus the identity in every bundle, extension points,
-  background tasks, alternate icons, privacy manifests, per-extension dSYMs and the app group in every signature. It
+  background tasks, alternate icons, privacy manifests, per-extension dSYMs, the built-in filter lists
+  (`scripts/check-content-rules`) and the app group in every signature. It
   rebuilds the Rust core, requires a clean tree and the generator's project, and stamps `ArdiaBuildCommit`,
   `ArdiaBuildDirty` and `ArdiaBuildSource`. `--unsigned` needs no Apple account and sends nothing.
+- The built-in ad, tracker and cookie banner lists come from a `ContentRules` folder in the app bundle
+  (`LiveServices.bundledListIds`). The Ardia target's `Stage Content Rules` build phase runs
+  `scripts/stage-content-rules`, which builds the pinned uBlock Origin Lite rules with
+  `crates/ardia-app/resources/ubol-webkit.sh` (the Mac app's converter) and copies the `.rules` files of the lists it
+  enables by default plus `annoyances-cookies`. A Release build fails without them, a Debug build warns, and without
+  the folder Block Ads falls back to the few dozen hosts in `BuiltInBlockRules.swift`.
 - `ios-release.yml` takes `app: native | expo` (default `native`) for `dry-run`, `upload`, `device`, `listing` and
   `app-store`. `release.yml` passes only `mode`, so the nightly and stable pipeline archives the native app by default
   (pass `app: expo` explicitly as a fallback).

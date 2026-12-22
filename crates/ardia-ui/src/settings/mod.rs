@@ -1,3 +1,4 @@
+pub mod add_extension;
 pub mod automations;
 mod confirmations;
 pub mod containers;
@@ -53,6 +54,7 @@ use crate::msg::{Emit, Msg};
 use crate::primitives::icons::Icon;
 use crate::primitives::reveal_highlight;
 use crate::primitives::text_input::{InputEvent, InputStyle, TextInput};
+use crate::primitives::tokens::typography::TextRole;
 use crate::primitives::tokens::{line_height, radius, space, type_size};
 use crate::primitives::{controls::NavigationCapsule, list::ListRow};
 use crate::settings::rows::Pane;
@@ -64,7 +66,7 @@ pub const NAV_WIDTH: f32 = 208.;
 pub const PANE_ROW_HEIGHT: f32 = 32.;
 pub const PANE_TILE: f32 = 20.0;
 pub const PANE_SYMBOL: f32 = 11.0;
-pub const PREVIEW_DELAY_MS: u64 = 140;
+pub use ardia_theme::motion::SETTINGS_PREVIEW_DELAY_MS as PREVIEW_DELAY_MS;
 const PROFILE_COMMAND: &str = "settings:profile:";
 pub const SETTINGS_PEOPLE_WINDOW: &str = "settings";
 const KEYS_COMMAND: &str = "settings:revealKeys:";
@@ -147,7 +149,9 @@ pub fn shortcut_of_on(platform: Platform, keystroke: &Keystroke) -> Option<Short
     ))
 }
 
-pub use delete_profile::{delete_profile_question, delete_profile_question_on};
+pub use delete_profile::{
+    DeletedData, DeletedReply, delete_profile_question, delete_profile_question_on,
+};
 pub use destination::{SettingsDestination, request};
 
 pub fn request_pane(pane: Pane, cx: &mut App) {
@@ -346,6 +350,7 @@ impl SettingsWindowView {
                 crate::scale::sync(&this.state, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
+                this.host.window_activation_changed();
                 this.report_pane(window.is_window_active());
                 this.window_active = crate::window::looks_active(window);
                 if window.is_window_active() && this.pane == Pane::Automations {
@@ -1760,6 +1765,7 @@ impl SettingsWindowView {
             return;
         }
         self.recording = None;
+        window.focus(&self.focus, cx);
         self.key_searching = true;
         let own = window.window_handle().window_id();
         let view = cx.weak_entity();
@@ -2238,7 +2244,9 @@ impl SettingsWindowView {
     }
 
     pub(crate) fn dismiss_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sync.sheet.is_some() && self.menu.is_none() && !self.scale_menu {
+        if automations::cancel_rule_drag(window, cx) {
+            cx.notify();
+        } else if self.sync.sheet.is_some() && self.menu.is_none() && !self.scale_menu {
             sync_sheets::close(self, window, cx);
         } else if self.automations.has_sheet() && self.menu.is_none() && !self.scale_menu {
             automations::close_sheet(self, cx);
@@ -2621,7 +2629,8 @@ impl SettingsWindowView {
                 }),
             })
             .child(
-                div()
+                TextRole::TitleEmphasis
+                    .apply(div())
                     .debug_selector(|| "settings-title".into())
                     .absolute()
                     .left(px(TITLEBAR * 2.))
@@ -2630,8 +2639,6 @@ impl SettingsWindowView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(type_size::title()))
-                    .font_weight(gpui::FontWeight::MEDIUM)
                     .truncate()
                     .child(self.title()),
             )
@@ -2689,6 +2696,7 @@ impl SettingsWindowView {
         self.sub.memo.frame = Default::default();
         self.note_blocker_outage();
         self.menu_viewport = window.viewport_size();
+        extras::pairing_probe::ensure_pairing_probe(self, cx);
         let blocks = panes::content(self);
         div()
             .id("settings-window")

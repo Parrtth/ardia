@@ -9,14 +9,13 @@ use serde_json::Value;
 
 use super::progress::DesktopLabels;
 use super::{
-    AUTOMATIC_CHECKS_KEY, DesktopUpdateDriver, SessionOutcome, attached_coordinator, data_dir,
-    default_string, drop_offer, held_update_dropped_with, later, later_on, set_default_integer,
-    with_prefs,
+    AUTOMATIC_CHECKS_KEY, DesktopUpdateDriver, attached_coordinator, data_dir, default_string,
+    drop_offer, held_update_dropped_with, later, later_on, set_default_string, with_prefs,
 };
 use crate::coordinator::AppCoordinator;
 use crate::net::Transport;
 use crate::updater::{self, Updater};
-use crate::windows_updates::{self as updates, Backend, Install, Offer, Ready, Session};
+use crate::windows_updates::{self as updates, Backend, Install, Offer};
 
 pub(crate) const INSTALL_FAILED_KEY: &str = "ACUpdateInstallFailedBuild";
 const INSTALL_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -49,6 +48,12 @@ fn peek_install() -> Option<Install> {
         .unwrap_or_else(updates::read_current_install)
 }
 
+fn noted_update() -> Option<(u64, u64)> {
+    let note = default_string(INSTALL_FAILED_KEY)?;
+    let (from, to) = note.split_once(" to ")?;
+    Some((from.parse().ok()?, to.parse().ok()?))
+}
+
 fn feed() -> updates::Feed {
     updates::Feed::release(Updater::feed_override())
 }
@@ -59,19 +64,6 @@ fn drop_offer_if(drops: impl FnOnce(UpdateChannel, u64) -> bool) {
         .is_some_and(|(channel, build)| drops(channel, build))
     {
         drop_offer::<WindowsDriver>();
-    }
-}
-
-impl From<Session> for SessionOutcome<Offer, Ready> {
-    fn from(session: Session) -> Self {
-        match session {
-            Session::UpToDate => Self::UpToDate {
-                newer_than_latest: false,
-            },
-            Session::Found(offer) => Self::Found(offer),
-            Session::Ready(ready) => Self::Ready(ready),
-            Session::Failed(failure) => Self::Failed(failure),
-        }
     }
 }
 
@@ -131,15 +123,17 @@ pub(crate) fn deliver(
     backend: &Backend,
     channel: UpdateChannel,
     session_id: u64,
-    session: Session,
+    session: updates::Session,
     install_after: bool,
 ) {
+    use crate::updater::lifecycle::UpdateInstaller as _;
+    let install = backend.installer.install();
     super::deliver_outcome::<WindowsDriver>(
         backend,
         channel,
         session_id,
-        (),
-        session.into(),
+        install,
+        session,
         install_after,
     );
 }
@@ -150,9 +144,6 @@ pub(crate) struct WindowsDriver;
 
 impl DesktopUpdateDriver for WindowsDriver {
     type Backend = Backend;
-    type Install = ();
-    type Offer = Offer;
-    type Ready = Ready;
 
     const AUTOMATIC_DOWNLOADS_PREF: &'static str = AUTOMATIC_CHECKS_KEY;
     const LABELS: DesktopLabels = LABELS;
@@ -184,20 +175,43 @@ impl DesktopUpdateDriver for WindowsDriver {
         INSTALLING.with(|installing| installing.set(false));
     }
 
-    fn remember_install_failure(build: u64) {
-        set_default_integer(INSTALL_FAILED_KEY, build as i64);
+    fn note_update_at_quit(build: u64) {
+        if let Some(running) = install() {
+            set_default_string(INSTALL_FAILED_KEY, &format!("{} to {build}", running.build));
+        }
     }
 
     fn after_launch(coordinator: &AppCoordinator) {
-        if let Some(build) = default_string(INSTALL_FAILED_KEY) {
+        let installed = install().map_or(0, |install| install.build);
+        let noted = noted_update();
+        let failed = noted
+            .filter(|(from, _)| *from == installed)
+            .map(|(_, to)| to);
+        let changed_since = noted.is_some() && failed.is_none();
+        if default_string(INSTALL_FAILED_KEY).is_some() {
             with_prefs(|prefs| prefs.set(INSTALL_FAILED_KEY, Value::Null));
+        }
+        let blocked = data_dir()
+            .and_then(|dir| {
+                updates::take_blocked_note(&dir.join(updates::DOWNLOADS_FOLDER), installed)
+            })
+            .filter(|(build, _)| !changed_since && failed.is_none_or(|failed| failed <= *build));
+        let notice = if let Some((build, code)) = blocked {
+            log::info!("[updater] build {build} was refused before it changed anything ({code})");
+            updates::blocked_notice(code)
+        } else if let Some(build) = failed {
             log::info!(
-                "[updater] the installer for build {build} didn't start when Ardia last quit"
+                "[updater] the update to build {build} chosen when Ardia last quit didn't happen"
             );
-            if !coordinator.show_update_notice(updates::install_failure_notice()) {
+            updates::install_failure_notice()
+        } else {
+            return;
+        };
+        coordinator.once_a_window_is_visible(|coordinator| {
+            if !coordinator.show_update_notice(notice) {
                 log::info!("[updater] no window to tell about the failed update");
             }
-        }
+        });
     }
 
     fn on_channel_switched(channel: UpdateChannel) {
@@ -216,63 +230,14 @@ impl DesktopUpdateDriver for WindowsDriver {
             .is_some_and(|(channel, _)| channel != current)
     }
 
-    fn record_offer(channel: UpdateChannel, _install: Self::Install, offer: &Self::Offer) {
+    fn record_offer(channel: UpdateChannel, _install: Install, offer: &Offer) {
         OFFERED.with(|offered| offered.set(Some((channel, offer.build))));
-    }
-
-    fn offer_version(offer: &Self::Offer) -> &str {
-        &offer.version
-    }
-
-    fn ready_offer(ready: &Self::Ready) -> &Self::Offer {
-        &ready.offer
-    }
-
-    fn ready_matches_offer(ready: &Self::Ready, offer: &Self::Offer) -> bool {
-        ready.offer.build == offer.build
-    }
-
-    fn busy(backend: &Self::Backend) -> bool {
-        backend.busy()
-    }
-
-    fn active_session(backend: &Self::Backend) -> Option<u64> {
-        backend.active_session()
-    }
-
-    fn current_session(backend: &Self::Backend) -> u64 {
-        backend.current_session()
-    }
-
-    fn ready(backend: &Self::Backend, channel: UpdateChannel) -> Option<Self::Ready> {
-        backend.ready(channel)
-    }
-
-    fn feed_url(backend: &Self::Backend, channel: UpdateChannel) -> String {
-        backend.feed_url(channel)
-    }
-
-    fn begin_with_progress(
-        backend: &Self::Backend,
-        channel: UpdateChannel,
-        fetch_package: bool,
-        mut progress: impl FnMut(&str, u64, u64) + Send + 'static,
-        finish: impl FnOnce(u64, Self::Install, SessionOutcome<Self::Offer, Self::Ready>)
-        + Send
-        + 'static,
-    ) -> Option<u64> {
-        backend.begin_with_progress(
-            channel,
-            fetch_package,
-            move |offer, got, total| progress(&offer.version, got, total),
-            move |id, session| finish(id, (), session.into()),
-        )
     }
 
     fn install_ready(
         coordinator: Weak<AppCoordinator>,
         backend: &Self::Backend,
-        ready: Self::Ready,
+        ready: updates::Ready,
         channel: UpdateChannel,
     ) {
         let after = backend.clone();

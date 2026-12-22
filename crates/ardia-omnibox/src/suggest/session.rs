@@ -137,11 +137,15 @@ impl Tabs {
             let mut c = Candidate::from_saved(&saved, 0, key);
             if let Some(name) = named {
                 c.title_lower = format!("{}\n{}", name.to_lowercase(), tab.title.to_lowercase());
+                if let Some(mark) = index.marks_at.get(with_root_slash(tab.url).as_str()) {
+                    c.title_lower.push('\n');
+                    c.title_lower
+                        .push_str(&clip(&mark.title, MAX_INDEXED_TITLE).to_lowercase());
+                }
                 c.title_words = words_of(&c.title_lower);
                 c.renamed = true;
                 out.renamed.insert(c.key.clone());
-                if let Some(at) = listed {
-                    let listed = &index.pages[at];
+                if let Some(listed) = listed.and_then(|at| index.pages.get(at)) {
                     c.visits = listed.visits;
                     c.visit_score = listed.visit_score;
                     c.last_visit = listed.last_visit;
@@ -161,9 +165,12 @@ impl Tabs {
     }
 
     pub(super) fn open_at(&self, url: &str, literal: bool) -> Option<Suggestion> {
-        let opened = with_root_slash(url);
+        let (url, id) = with_host_case(url, |url| {
+            self.preferred.get(page_key(&with_root_slash(url)).as_str())
+        })?;
+        let opened = with_root_slash(&url);
         let key = page_key(&opened);
-        let keyed = self.rows.get(self.preferred.get(key.as_str())?)?;
+        let keyed = self.rows.get(id)?;
         let fragment = plain_fragment(&opened);
         let document = |url: &str| with_root_slash(url.split('#').next().unwrap_or(url));
         let same = |t: &&Open| {
@@ -181,6 +188,10 @@ impl Tabs {
             })
             .or_else(|| (fragment.is_empty() && !literal).then_some(keyed))?;
         Some(shown.page(opened, &shown.row.title))
+    }
+
+    pub(super) fn on_one_page(&self, key: &str) -> bool {
+        self.duplicates.contains_key(key)
     }
 
     pub(super) fn guessed(&self, guess: &str) -> Option<Suggestion> {
@@ -227,10 +238,14 @@ pub(super) enum Hit {
 }
 
 impl Hit {
-    pub(super) fn candidate<'a>(self, index: &'a SuggestionIndex, tabs: &'a Tabs) -> &'a Candidate {
+    pub(super) fn candidate<'a>(
+        self,
+        index: &'a SuggestionIndex,
+        tabs: &'a Tabs,
+    ) -> Option<&'a Candidate> {
         match self {
-            Self::Listed(at) => &index.pages[at],
-            Self::Extra(at) => &tabs.extra[at],
+            Self::Listed(at) => index.pages.get(at),
+            Self::Extra(at) => tabs.extra.get(at),
         }
     }
 }
@@ -247,11 +262,12 @@ impl<K, V, const CAP: usize> Lru<K, V, CAP> {
         self.entries.clear();
     }
 
-    pub(super) fn promote(&mut self, at: usize) -> &V {
-        for i in at + 1..self.entries.len() {
-            self.entries.swap(i - 1, i);
+    pub(super) fn promote(&mut self, at: usize) -> Option<&V> {
+        let (selected, rest) = self.entries.get_mut(at..)?.split_first_mut()?;
+        for later in rest.iter_mut().rev() {
+            std::mem::swap(selected, later);
         }
-        &self.entries.last().unwrap().1
+        self.entries.last().map(|(_, value)| value)
     }
 
     pub(super) fn insert(&mut self, key: K, value: V) {
@@ -281,7 +297,7 @@ impl Queries {
             .enumerate()
             .filter(|(_, (key, _))| key == q || one_word && extends(key.as_bytes(), q.as_bytes()))
             .max_by_key(|(_, (key, _))| key.len())?;
-        Some((key == q, self.promote(at).clone()))
+        Some((key == q, self.promote(at)?.clone()))
     }
 }
 
@@ -316,11 +332,13 @@ pub(super) fn scores<'a>(
         return Box::new(hits);
     };
     let scores = match cache.lookup(q, parsed.tokens.len() == 1) {
-        Some((true, prev)) => return Box::new((0..prev.len()).map(move |i| prev[i])),
+        Some((true, prev)) => {
+            return Box::new((0..prev.len()).filter_map(move |i| prev.get(i).copied()));
+        }
         Some((false, prev)) => prev
             .iter()
             .filter_map(|&(hit, _)| {
-                let m = parsed.score(hit.candidate(index, tabs));
+                let m = parsed.score(hit.candidate(index, tabs)?);
                 (m > 0.0).then_some((hit, m))
             })
             .collect::<Scores>(),
@@ -333,5 +351,5 @@ pub(super) fn scores<'a>(
         }
     };
     cache.insert(q.to_string(), scores.clone());
-    Box::new((0..scores.len()).map(move |i| scores[i]))
+    Box::new((0..scores.len()).filter_map(move |i| scores.get(i).copied()))
 }

@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use ardia_crypto::RustCrypto;
@@ -15,8 +15,26 @@ use ardia_update_core::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::desktop_update_worker::{SignedAsset, UpdateWorker, download_signed, prune_entries};
+use crate::desktop_update_worker::{SignedAsset, download_signed, prune_entries};
 use crate::net::{NetError, Transport};
+use crate::updater::lifecycle::{self, DesktopBackend, UpdateInstaller};
+
+mod at_quit;
+mod blocks;
+mod settings;
+
+use at_quit::spawn_installer;
+pub use at_quit::{
+    HeldAtQuit, QuitInstall, held_at_quit, install_after_saving, reopens_after, session_ending,
+};
+pub(crate) use at_quit::{START_LIMIT, answer_within};
+pub use blocks::{
+    blocked_notice, install_failure_notice, reopen_after_refused_install, take_blocked_note,
+};
+use blocks::{launch_failure, note_block};
+#[cfg(test)]
+pub(crate) use settings::unreadable;
+pub use settings::{Flushed, PREFS_FLUSH_AT_QUIT, Prefs};
 
 pub const RELEASE_FEED: &str = "https://github.com/ardia-browser/ardia/releases/latest/download/";
 pub const STABLE_FEED: &str = "windows-update-stable.feed";
@@ -34,18 +52,9 @@ pub const BUILD_IDENTITY: &str = "Ardia.build.json";
 pub const UNINSTALLER: &str = "unins000.exe";
 pub const DOWNLOADS_FOLDER: &str = "Updates";
 pub const PREFS_FILE: &str = "update-settings.json";
-pub const INSTALLER_ARGS: [&str; 4] = [
-    "/VERYSILENT",
-    "/SUPPRESSMSGBOXES",
-    "/NORESTART",
-    "/relaunch=1",
-];
 pub const FEED_DEADLINE: Duration = Duration::from_secs(30);
-pub const PREFS_FLUSH_AT_QUIT: Duration = Duration::from_secs(2);
 pub const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(30 * 60);
-const PREFS_FLUSH_WAIT: Duration = Duration::from_secs(5);
 const MAX_IDENTITY_BYTES: u64 = 4096;
-const MAX_PREFS_BYTES: u64 = 64 * 1024;
 const INSTALLER_PREFIX: &str = "Ardia-Setup-";
 const PARTIAL_SUFFIX: &str = ".partial";
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
@@ -168,11 +177,12 @@ pub struct Offer {
     pub bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Checked {
-    UpToDate,
-    Offer(Offer),
-}
+pub type Checked = lifecycle::Checked<Offer>;
+pub type Session = lifecycle::Session<Offer, Ready>;
+pub type Backend = DesktopBackend<WindowsInstaller>;
+const UP_TO_DATE: Checked = Checked::UpToDate {
+    newer_than_latest: false,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -183,6 +193,7 @@ pub enum Failure {
     Download(String),
     Checksum,
     Launch(String),
+    Blocked(i32),
 }
 
 impl Failure {
@@ -201,6 +212,7 @@ impl Failure {
                 "the installer isn't a single plain file of the signed size and SHA-256".to_owned()
             }
             Failure::Launch(problem) => format!("the installer didn't start ({problem})"),
+            Failure::Blocked(code) => format!("Windows blocked the installer (error {code})"),
         }
     }
 }
@@ -238,7 +250,7 @@ pub fn verify_offer(
         core_channel(channel),
     ) {
         Ok(update) => update,
-        Err(UpdateError::NotNewer) => return Ok(Checked::UpToDate),
+        Err(UpdateError::NotNewer) => return Ok(UP_TO_DATE),
         Err(error) => return Err(Failure::Refused(error)),
     };
     let offered = Version::parse(update.version).map_err(Failure::Refused)?;
@@ -337,7 +349,7 @@ pub fn check(
         MAX_ENVELOPE_BYTES,
     )?;
     if status == 404 {
-        return Ok(Checked::UpToDate);
+        return Ok(UP_TO_DATE);
     }
     if !(200..300).contains(&status) {
         return Err(Failure::Status(status));
@@ -530,11 +542,11 @@ impl Held {
         self.channel
     }
 
-    pub fn run(self) -> Result<(), Failure> {
-        let started = spawn_installer(&self.run_path);
+    fn run(self, gave_up: &AtomicBool) -> Result<(), Failure> {
+        let started = spawn_installer(&self.run_path, gave_up);
         drop(self.file);
         drop(self.folder);
-        started.map_err(|error| Failure::Launch(error.to_string()))
+        started.map_err(|error| launch_failure(&error))
     }
 }
 
@@ -556,98 +568,6 @@ pub fn hold(ready: &Ready, channel: UpdateChannel) -> Result<Held, Failure> {
         channel,
         run_path,
     })
-}
-
-pub fn start_held(held: Held) -> Result<(), Failure> {
-    let build = held.ready().offer.build;
-    let started = held.run();
-    match &started {
-        Ok(()) => {
-            ardia_telemetry::counts::count("windows_update_installs");
-            log::info!("[updater] started the installer for build {build} as Ardia quits");
-        }
-        Err(failure) => {
-            ardia_telemetry::counts::count("windows_update_install_failures");
-            log::warn!(
-                "[updater] the installer for build {build} didn't start: {}",
-                failure.describe()
-            );
-            crate::updater::remember_install_failure(build);
-        }
-    }
-    started
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuitInstall {
-    NothingHeld,
-    Started,
-    Refused,
-    SessionEnding,
-}
-
-pub fn install_at_quit(
-    app: &crate::coordinator::AppCoordinator,
-    session_ending: impl FnOnce() -> bool,
-    channel: UpdateChannel,
-) -> QuitInstall {
-    if session_ending() {
-        if app.disarm_held_update("Windows is ending the session") {
-            log::info!("[updater] the held update waits for the next quit");
-        }
-        return QuitInstall::SessionEnding;
-    }
-    match app.take_update_for_committed_quit(channel).map(start_held) {
-        Some(Ok(())) => QuitInstall::Started,
-        Some(Err(_)) => QuitInstall::Refused,
-        None => QuitInstall::NothingHeld,
-    }
-}
-
-pub fn reopens_after(install: QuitInstall, session_ending: impl FnOnce() -> bool) -> bool {
-    install == QuitInstall::Refused && !session_ending()
-}
-
-pub fn reopen_after_refused_install(
-    app: &crate::coordinator::AppCoordinator,
-    install: QuitInstall,
-    session_ending: impl FnOnce() -> bool,
-) {
-    if !reopens_after(install, session_ending) {
-        return;
-    }
-    let target = crate::relaunch::RelaunchTarget::current(app.config());
-    match target
-        .ok_or_else(|| std::io::Error::other("no safe restart target"))
-        .and_then(|target| target.start())
-    {
-        Ok(()) => {
-            ardia_telemetry::counts::count("windows_update_refused_reopens");
-            log::info!(
-                "[updater] Ardia reopens once it has quit, since the installer didn't start"
-            );
-        }
-        Err(problem) => {
-            ardia_telemetry::counts::count("windows_update_refused_reopen_failures");
-            log::warn!("[updater] Ardia won't reopen after the installer didn't start: {problem}");
-        }
-    }
-}
-
-pub fn install_failure_notice() -> String {
-    "Ardia couldn't start the update installer, so it didn't update. Choose Update to try again."
-        .to_owned()
-}
-
-#[cfg(windows)]
-pub fn session_ending() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
-    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
-}
-
-#[cfg(not(windows))]
-pub fn session_ending() -> bool {
-    false
 }
 
 fn prune_installers(folder: &Path, keep: &Path) {
@@ -754,304 +674,76 @@ fn describe_net(error: &NetError) -> String {
     }
 }
 
-#[cfg(windows)]
-fn spawn_installer(path: &Path) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
-    let start = |flags: u32| {
-        Command::new(path)
-            .args(INSTALLER_ARGS)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(flags)
-            .spawn()
-    };
-    start(CREATE_BREAKAWAY_FROM_JOB)
-        .or_else(|_| start(0))
-        .map(drop)
+#[derive(Clone)]
+pub struct WindowsInstaller {
+    install: Install,
+    feed: Feed,
 }
 
-#[cfg(not(windows))]
-fn spawn_installer(_path: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "the Windows installer runs only on Windows",
-    ))
-}
+impl UpdateInstaller for WindowsInstaller {
+    type Install = Install;
+    type Offer = Offer;
+    type Ready = Ready;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Session {
-    UpToDate,
-    Found(Offer),
-    Ready(Ready),
-    Failed(Failure),
-}
+    const THREAD: &'static str = "windows-update";
+    const START_FAILURE: &'static str = "couldn't start the Windows update check";
 
-pub fn run_session(
-    transport: &dyn Transport,
-    feed: &Feed,
-    install: &Install,
-    downloads: &Path,
-    channel: UpdateChannel,
-    fetch_installer: bool,
-) -> Session {
-    run_session_with_progress(
-        transport,
-        feed,
-        install,
-        downloads,
-        channel,
-        fetch_installer,
-        &mut |_, _, _| {},
-    )
-}
+    fn feed_url(&self, channel: UpdateChannel) -> String {
+        self.feed.url(channel)
+    }
 
-pub fn run_session_with_progress(
-    transport: &dyn Transport,
-    feed: &Feed,
-    install: &Install,
-    downloads: &Path,
-    channel: UpdateChannel,
-    fetch_installer: bool,
-    progress: &mut dyn FnMut(&Offer, u64, u64),
-) -> Session {
-    match check(transport, feed, install, channel) {
-        Err(failure) => Session::Failed(failure),
-        Ok(Checked::UpToDate) => Session::UpToDate,
-        Ok(Checked::Offer(offer)) if !fetch_installer => Session::Found(offer),
-        Ok(Checked::Offer(offer)) => {
-            progress(&offer, 0, offer.bytes);
-            match download_with_progress(
-                transport,
-                feed,
-                &offer,
-                downloads,
-                &mut |received, total| progress(&offer, received, total),
-            ) {
-                Ok(ready) => Session::Ready(ready),
-                Err(failure) => Session::Failed(failure),
-            }
-        }
+    fn install(&self) -> Install {
+        self.install.clone()
+    }
+
+    fn check(
+        &self,
+        transport: &dyn Transport,
+        install: &Install,
+        channel: UpdateChannel,
+    ) -> Result<Checked, Failure> {
+        check(transport, &self.feed, install, channel)
+    }
+
+    fn package_bytes(offer: &Offer) -> Option<u64> {
+        Some(offer.bytes)
+    }
+
+    fn stage(
+        &self,
+        transport: &dyn Transport,
+        offer: &Offer,
+        downloads: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<Ready, Failure> {
+        download_with_progress(transport, &self.feed, offer, downloads, progress)
+    }
+
+    fn version(offer: &Offer) -> &str {
+        &offer.version
+    }
+
+    fn staged_offer(ready: &Ready) -> &Offer {
+        &ready.offer
+    }
+
+    fn same_release(staged: &Offer, offered: &Offer) -> bool {
+        staged.build == offered.build
     }
 }
 
-#[derive(Clone)]
-pub struct Backend {
-    install: Install,
-    feed: Feed,
-    downloads: PathBuf,
-    transport: Arc<dyn Transport>,
-    worker: UpdateWorker<Ready>,
-}
-
-impl Backend {
+impl DesktopBackend<WindowsInstaller> {
     pub fn new(
         install: Install,
         feed: Feed,
         downloads: PathBuf,
         transport: Arc<dyn Transport>,
     ) -> Backend {
-        Backend {
-            install,
-            feed,
-            downloads,
-            transport,
-            worker: UpdateWorker::default(),
-        }
-    }
-
-    pub fn busy(&self) -> bool {
-        self.worker.busy()
-    }
-
-    pub fn active_session(&self) -> Option<u64> {
-        self.worker.active_session()
-    }
-
-    pub fn current_session(&self) -> u64 {
-        self.worker.current_session()
-    }
-
-    pub fn ready(&self, channel: UpdateChannel) -> Option<Ready> {
-        self.worker.ready(channel)
+        DesktopBackend::with_installer(WindowsInstaller { install, feed }, downloads, transport)
     }
 
     pub fn forget_ready_of(&self, channel: UpdateChannel, build: u64) {
-        self.worker
-            .forget_ready(|from, ready| from == channel && ready.offer.build == build);
-    }
-
-    pub fn feed_url(&self, channel: UpdateChannel) -> String {
-        self.feed.url(channel)
-    }
-
-    pub fn begin(
-        &self,
-        channel: UpdateChannel,
-        fetch_installer: bool,
-        finish: impl FnOnce(Session) + Send + 'static,
-    ) -> bool {
-        let done = move |_, session| finish(session);
-        self.begin_with_progress(channel, fetch_installer, |_, _, _| {}, done)
-            .is_some()
-    }
-
-    pub fn begin_with_progress(
-        &self,
-        channel: UpdateChannel,
-        fetch_installer: bool,
-        mut progress: impl FnMut(&Offer, u64, u64) + Send + 'static,
-        finish: impl FnOnce(u64, Session) + Send + 'static,
-    ) -> Option<u64> {
-        let me = self.clone();
-        self.worker.begin(
-            "windows-update",
-            "couldn't start the Windows update check",
-            move || {
-                run_session_with_progress(
-                    &*me.transport,
-                    &me.feed,
-                    &me.install,
-                    &me.downloads,
-                    channel,
-                    fetch_installer,
-                    &mut progress,
-                )
-            },
-            move |session, slot| match session {
-                Session::Ready(ready) => *slot = Some((channel, ready.clone())),
-                Session::UpToDate => *slot = None,
-                Session::Found(offer) => {
-                    slot.take_if(|(from, ready)| {
-                        *from != channel || ready.offer.build != offer.build
-                    });
-                }
-                Session::Failed(_) => {}
-            },
-            finish,
-        )
-    }
-}
-
-enum PrefWrite {
-    Save(String),
-    Flush(SyncSender<()>),
-}
-
-pub struct Prefs {
-    values: serde_json::Map<String, Value>,
-    writer: Option<Sender<PrefWrite>>,
-}
-
-impl Prefs {
-    pub fn open(path: Option<PathBuf>) -> Prefs {
-        let values = path
-            .as_deref()
-            .and_then(|path| read_capped(path, MAX_PREFS_BYTES))
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|value| match value {
-                Value::Object(values) => Some(values),
-                _ => None,
-            })
-            .unwrap_or_default();
-        Prefs {
-            values,
-            writer: path.and_then(start_writer),
-        }
-    }
-
-    pub fn string(&self, key: &str) -> Option<String> {
-        match self.values.get(key)? {
-            Value::String(text) => Some(text.clone()),
-            Value::Number(number) => Some(number.to_string()),
-            _ => None,
-        }
-    }
-
-    pub fn flag(&self, key: &str) -> Option<bool> {
-        self.values.get(key)?.as_bool()
-    }
-
-    pub fn set(&mut self, key: &str, value: Value) {
-        if self.values.get(key) == Some(&value) {
-            return;
-        }
-        self.values.insert(key.to_owned(), value);
-        if let Some(writer) = &self.writer {
-            let text = Value::Object(self.values.clone()).to_string();
-            writer.send(PrefWrite::Save(text)).ok();
-        }
-    }
-
-    pub fn flush(&self) -> bool {
-        self.flush_within(PREFS_FLUSH_WAIT)
-    }
-
-    pub fn flush_within(&self, wait_at_most: Duration) -> bool {
-        let Some(writer) = &self.writer else {
-            return true;
-        };
-        let (done, wait) = std::sync::mpsc::sync_channel(1);
-        writer.send(PrefWrite::Flush(done)).is_ok() && wait.recv_timeout(wait_at_most).is_ok()
-    }
-}
-
-fn start_writer(path: PathBuf) -> Option<Sender<PrefWrite>> {
-    spawn_writer(move |text| save_atomically(&path, text))
-}
-
-fn spawn_writer(mut save: impl FnMut(&str) + Send + 'static) -> Option<Sender<PrefWrite>> {
-    let (writer, writes) = std::sync::mpsc::channel::<PrefWrite>();
-    let started =
-        crate::counted::thread_under("update-settings", crate::counted::token(), move || {
-            while let Ok(first) = writes.recv() {
-                let mut newest = None;
-                let mut flushes = Vec::new();
-                for write in std::iter::once(first).chain(writes.try_iter()) {
-                    match write {
-                        PrefWrite::Save(text) => newest = Some(text),
-                        PrefWrite::Flush(done) => flushes.push(done),
-                    }
-                }
-                if let Some(text) = newest {
-                    save(&text);
-                }
-                for done in flushes {
-                    done.send(()).ok();
-                }
-            }
-        });
-    match started {
-        Ok(()) => Some(writer),
-        Err(problem) => {
-            log::warn!("[updater] the update settings can't be saved: {problem}");
-            None
-        }
-    }
-}
-
-fn save_atomically(path: &Path, text: &str) {
-    let name = path
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let staged = path.with_file_name(format!("{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&staged, path));
-    if let Err(problem) = written {
-        std::fs::remove_file(&staged).ok();
-        log::warn!("[updater] couldn't save the update settings: {problem}");
+        self.forget_ready_where(channel, |staged| staged.build == build);
     }
 }
 
@@ -1068,10 +760,11 @@ pub(crate) fn read_current_install() -> Option<Install> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::net::Reply;
     use crate::net::stub::StubTransport;
+    use crate::updater::lifecycle::SessionBackend;
     use ed25519_dalek::{Signer, SigningKey};
     use parking_lot::Mutex;
 
@@ -1100,7 +793,7 @@ mod tests {
         }
     }
 
-    fn installed(build: u64) -> Install {
+    pub(crate) fn installed(build: u64) -> Install {
         installed_at("0.2.51-nightly.3", build)
     }
 
@@ -1241,7 +934,7 @@ mod tests {
                 &installed(7400),
                 UpdateChannel::Nightly
             ),
-            Ok(Checked::UpToDate)
+            Ok(UP_TO_DATE)
         );
         assert_eq!(
             verify_offer(
@@ -1325,7 +1018,7 @@ mod tests {
         );
         assert_eq!(
             offered("0.2.52", 7300, &nightly_4),
-            Ok(Checked::UpToDate),
+            Ok(UP_TO_DATE),
             "a newer version under a build that isn't newer is never offered"
         );
     }
@@ -1354,7 +1047,7 @@ mod tests {
         );
         assert_eq!(
             check(&*transport, &feed, &installed(7300), UpdateChannel::Stable),
-            Ok(Checked::UpToDate),
+            Ok(UP_TO_DATE),
             "a channel with no Windows feed yet is up to date"
         );
         let failing = StubTransport::new(Box::new(|_, _, _| reply(503, b"")));
@@ -1570,6 +1263,29 @@ mod tests {
         assert!(download(&*offline, &feed, &offer, folder.path()).is_ok());
     }
 
+    fn run_session(
+        transport: &dyn Transport,
+        feed: &Feed,
+        install: &Install,
+        downloads: &Path,
+        channel: UpdateChannel,
+        fetch_installer: bool,
+    ) -> Session {
+        let installer = WindowsInstaller {
+            install: install.clone(),
+            feed: feed.clone(),
+        };
+        lifecycle::run_session(
+            &installer,
+            transport,
+            install,
+            downloads,
+            channel,
+            fetch_installer,
+            &mut |_, _, _| {},
+        )
+    }
+
     fn ready_in(folder: &Path) -> Ready {
         let transport = serving(release("0.2.51-nightly.4", 7400, b"installer"));
         let Session::Ready(ready) = run_session(
@@ -1682,12 +1398,14 @@ mod tests {
         );
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let first = done_tx.clone();
-        assert!(backend.begin(UpdateChannel::Nightly, true, move |session| {
-            first.send(session).ok();
-        }));
+        assert!(
+            backend.begin(UpdateChannel::Nightly, true, move |_, session| {
+                first.send(session).ok();
+            })
+        );
         assert!(backend.busy());
         assert!(
-            !backend.begin(UpdateChannel::Nightly, true, move |session| {
+            !backend.begin(UpdateChannel::Nightly, true, move |_, session| {
                 done_tx.send(session).ok();
             })
         );
@@ -1717,81 +1435,5 @@ mod tests {
         );
         backend.forget_ready_of(UpdateChannel::Nightly, 7400);
         assert_eq!(backend.ready(UpdateChannel::Nightly), None);
-    }
-
-    #[test]
-    fn update_settings_are_written_off_the_caller_in_order() {
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join(PREFS_FILE);
-        let mut prefs = Prefs::open(Some(path.clone()));
-        assert_eq!(prefs.string("ACUpdateChannel"), None);
-        for step in 0..50 {
-            prefs.set("ACUpdateLastCheckMs", Value::from(step));
-        }
-        prefs.set("ACUpdateChannel", Value::from("nightly"));
-        prefs.set("SUEnableAutomaticChecks", Value::from(false));
-        assert!(
-            prefs.flush(),
-            "every queued setting is saved before the flush returns"
-        );
-        let reopened = Prefs::open(Some(path.clone()));
-        assert_eq!(
-            reopened.string("ACUpdateChannel").as_deref(),
-            Some("nightly")
-        );
-        assert_eq!(reopened.flag("SUEnableAutomaticChecks"), Some(false));
-        assert_eq!(
-            reopened.string("ACUpdateLastCheckMs").as_deref(),
-            Some("49"),
-            "the last write wins"
-        );
-        let left: Vec<_> = std::fs::read_dir(folder.path())
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name())
-            .collect();
-        assert_eq!(
-            left,
-            vec![std::ffi::OsString::from(PREFS_FILE)],
-            "no staging file is left behind"
-        );
-        std::fs::write(&path, b"[1, 2]").unwrap();
-        assert_eq!(Prefs::open(Some(path)).string("ACUpdateChannel"), None);
-    }
-
-    #[test]
-    fn a_backlog_of_update_settings_is_saved_once_as_its_newest_snapshot() {
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let saved = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let seen = saved.clone();
-        let mut prefs = Prefs {
-            values: serde_json::Map::new(),
-            writer: spawn_writer(move |text| {
-                seen.lock().push(serde_json::from_str(text).unwrap());
-                entered_tx.send(()).ok();
-                release_rx.recv().ok();
-            }),
-        };
-        prefs.set("ACUpdateLastCheckMs", Value::from(0));
-        entered_rx.recv().unwrap();
-        for step in 1..50 {
-            prefs.set("ACUpdateLastCheckMs", Value::from(step));
-        }
-        prefs.set("ACUpdateChannel", Value::from("nightly"));
-        release_tx.send(()).unwrap();
-        release_tx.send(()).unwrap();
-        assert!(prefs.flush_within(Duration::from_secs(60)));
-        let saved = saved.lock();
-        assert_eq!(
-            saved.len(),
-            2,
-            "the writes queued behind a slow save collapse into one"
-        );
-        assert_eq!(
-            saved[1],
-            serde_json::json!({"ACUpdateLastCheckMs": 49, "ACUpdateChannel": "nightly"}),
-            "only the newest snapshot is written"
-        );
     }
 }

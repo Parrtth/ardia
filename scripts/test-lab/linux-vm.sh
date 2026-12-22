@@ -116,6 +116,7 @@ case "$cmd" in
       tart set "$linux_vm" --cpu "${ARDIA_LAB_VM_CPUS:-4}" --memory "${ARDIA_LAB_VM_MEMORY_MB:-6144}" --disk-size "${ARDIA_LAB_VM_DISK_GB:-40}" --display 1600x1000
     fi
     if [ "$(state)" != running ]; then
+      ask_build_gate "a Tart VM"
       note "booting $linux_vm headless with Rosetta"
       nohup tart run "$linux_vm" --no-graphics --rosetta=rosetta >"$vm_log" 2>&1 &
     fi

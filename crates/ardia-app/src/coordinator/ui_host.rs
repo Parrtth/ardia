@@ -1,4 +1,4 @@
-use ardia_ui::window::swipe_overlay::{PageSwipe, SwipeHaptic, SwipeList};
+use ardia_ui::window::swipe_overlay::{DetentWeight, PageSwipe, SwipeHaptic, SwipeList};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -7,10 +7,10 @@ use ardia_state::actions::Action;
 use ardia_state::{BrowserStore, ProfileId, TabId, WindowId};
 use ardia_theme::IconTheme;
 use ardia_ui::host_data::{
-    CastPanel, ExtensionList, ExtensionPopupView, HostSignal, HostTopics, ImportProgress,
-    SyncStatus,
+    CastPanel, ExtensionList, ExtensionPopupView, HostSignal, ImportProgress, SyncStatus,
 };
-use ardia_ui::{HostCommand, HostTabView, UiHost, UtilityWindowKind};
+use ardia_ui::{Confirmation, HostCommand, HostTabView, UiHost, UtilityWindowKind};
+use futures::channel::oneshot::Receiver;
 use gpui::AnyWindowHandle;
 
 use super::{AppCoordinator, PAGE_DRAW_STATE_SCRIPT, ShellEffect, platform, top_app};
@@ -31,7 +31,11 @@ impl UiHost for AppCoordinator {
     }
 
     fn dispatch(&self, action: Action) {
-        super::new_tab::dispatch(self, action);
+        super::new_tab::dispatch_from_ui(self, action);
+    }
+
+    fn conditional_dispatch(&self) -> ardia_ui::host::ConditionalDispatch {
+        self.conditional_dispatcher()
     }
 
     fn dispatch_new_tab(
@@ -218,7 +222,7 @@ impl UiHost for AppCoordinator {
     }
 
     fn offers_global_shortcut(&self) -> bool {
-        crate::global_hotkey::WORKS_FROM_OTHER_APPS
+        crate::global_hotkey::works_from_other_apps()
     }
 
     fn webkit_passkey_access(&self) -> ardia_ui::settings::engines::PasskeyAccess {
@@ -240,6 +244,10 @@ impl UiHost for AppCoordinator {
     fn tracks_page_slots(&self) -> bool {
         self.engine()
             .is_some_and(|engine| engine.app_owns_windows())
+    }
+
+    fn page_views_never_attach(&self) -> bool {
+        self.tracks_page_slots() && !self.engine_serves_page_views()
     }
 
     fn page_slots(
@@ -299,12 +307,9 @@ impl UiHost for AppCoordinator {
         if self.is_shutting_down() {
             return;
         }
-        let mut bridge = self.bridge.lock();
-        if recoverable {
-            bridge.chrome_recoverable.insert(window);
-        } else {
-            bridge.chrome_recoverable.remove(&window);
-        }
+        self.bridge
+            .lock()
+            .mark_chrome_recoverable(window, recoverable);
     }
 
     fn devtools_layout(
@@ -378,66 +383,19 @@ impl UiHost for AppCoordinator {
     }
 
     fn awaits_first_page(&self, tab: &TabId) -> bool {
-        let shown = self
+        let loading = self
             .store
             .snapshot()
             .tab(tab.as_str())
-            .is_some_and(|t| !t.url.is_empty() && t.url != "about:blank");
-        shown
-            && self
-                .engine_tab(tab)
-                .zip(self.engine())
-                .and_then(|(engine_tab, engine)| engine.tab_info(engine_tab).ok())
-                .is_some_and(|info| info.loading && info.committed_initial)
+            .is_some_and(|t| t.live.loading && !t.url.is_empty() && t.url != "about:blank");
+        let bridge = self.bridge.lock();
+        loading
+            && bridge.tabs.by_left(tab).is_some()
+            && bridge.runtime(tab).engine.first_page == super::FirstPage::Pending
     }
 
     fn extension_command(&self, command: ardia_ui::host::ExtensionCommand) {
-        use ardia_ui::host::ExtensionCommand;
-        match command {
-            ExtensionCommand::ExecuteAction { tab, extension_id } => {
-                self.run_extension_action(&tab, &extension_id);
-            }
-            ExtensionCommand::SetPinned {
-                window,
-                extension_id,
-                pinned,
-            } => self.pin_extension(&window, &extension_id, pinned),
-            ExtensionCommand::ClosePopup(window) => self.close_popup(&window),
-            ExtensionCommand::Remove {
-                window,
-                extension_id,
-            } => self.uninstall_extension(&window, &extension_id),
-            ExtensionCommand::Move {
-                window,
-                extension_id,
-                to,
-            } => self.reorder_extension(&window, &extension_id, to),
-            ExtensionCommand::ToggleSidePanel {
-                window,
-                extension_id,
-            } => self.flip_side_panel(&window, &extension_id),
-            ExtensionCommand::CloseSidePanel(window) => self.close_side_panel_on_tab(&window),
-            ExtensionCommand::ResolveInstall {
-                request_id,
-                accepted,
-            } => self.answer_install(&request_id, accepted),
-            ExtensionCommand::SetPinDialog { window, open } => {
-                let changed = {
-                    let mut bridge = self.bridge.lock();
-                    if open {
-                        bridge.pin_dialogs.insert(window)
-                    } else {
-                        bridge.pin_dialogs.remove(&window)
-                    }
-                };
-                if changed {
-                    self.signal.emit(HostTopics::EXTENSIONS);
-                }
-            }
-            ExtensionCommand::InstallCrx { window, path } => {
-                self.install_dropped_crx(&window, &path);
-            }
-        }
+        self.run_extension_command(command);
     }
 
     fn open_little_ardia_in_main(&self, window_id: WindowId) {
@@ -450,6 +408,10 @@ impl UiHost for AppCoordinator {
 
     fn open_utility_window(&self, kind: UtilityWindowKind) {
         self.effect(ShellEffect::OpenUtility(kind));
+    }
+
+    fn intro_closed(&self, was_active: bool) {
+        self.effect(ShellEffect::IntroClosed { was_active });
     }
 
     fn request_window_close(&self, window_id: WindowId) {
@@ -554,9 +516,9 @@ impl UiHost for AppCoordinator {
     fn search_suggestions(
         &self,
         profile_id: ProfileId,
-        url: String,
+        request: ardia_state::omnibox::SuggestRequest,
     ) -> futures::channel::oneshot::Receiver<Option<String>> {
-        self.fetch_search_suggestions(&profile_id, url)
+        self.fetch_search_suggestions(&profile_id, request)
     }
 
     fn ntp_extras(&self) -> ardia_state::ntp_extras::NtpExtras {
@@ -857,12 +819,12 @@ impl UiHost for AppCoordinator {
         self.export_bookmarks_of(&window_id, &profile_id);
     }
 
-    fn confirm_in_window(
-        &self,
-        window_id: WindowId,
-        question: ardia_ui::Confirmation,
-    ) -> futures::channel::oneshot::Receiver<bool> {
+    fn confirm_in_window(&self, window_id: WindowId, question: Confirmation) -> Receiver<bool> {
         self.ask_in_window(&window_id, question)
+    }
+
+    fn data_deleted_with(&self, profile: &ProfileId) -> ardia_ui::settings::DeletedReply {
+        self.data_deleted_with(profile)
     }
 
     fn confirm_attached(
@@ -1011,6 +973,10 @@ impl UiHost for AppCoordinator {
         platform::will_exit_page_full_screen(self);
     }
 
+    fn window_sight(&self, window: &gpui::Window) -> ardia_ui::window::lost_screen::Sighting {
+        platform::window_sight(self, window)
+    }
+
     fn window_corner(&self, window: &gpui::Window) -> Option<ardia_ui::WindowCorner> {
         crate::window_corner::corner(window)
     }
@@ -1024,13 +990,7 @@ impl UiHost for AppCoordinator {
     }
 
     fn page_editing_text(&self, tab_id: &TabId) -> Option<bool> {
-        let engine_tab = self.engine_tab(tab_id)?;
-        let engine = self.engine()?;
-        let side = self.side()?.borrow();
-        let view = side.views.get(&engine_tab)?;
-        engine
-            .page_view(view, ardia_engine::PageViewQuery::IsEditingText)
-            .ok()
+        self.page_editing_text_of(tab_id)
     }
 
     fn sidebar_player_tab(&self, window_id: &WindowId, profile_id: &ProfileId) -> Option<TabId> {
@@ -1164,7 +1124,7 @@ impl UiHost for AppCoordinator {
     }
 
     fn installed_app(&self, tab_id: &TabId) -> Option<String> {
-        self.installed_app_for(tab_id).map(|app| app.name)
+        self.shown_installed_app(tab_id).map(|app| app.name)
     }
 
     fn note_system_dark(&self, dark: bool) {
@@ -1216,6 +1176,10 @@ impl UiHost for AppCoordinator {
 
     fn app_active(&self) -> bool {
         platform::app_active()
+    }
+
+    fn window_activation_changed(&self) {
+        self.wake();
     }
 
     fn intro_music(&self, command: ardia_ui::host::IntroMusicCommand) {
@@ -1379,7 +1343,7 @@ impl UiHost for AppCoordinator {
     }
 
     fn video_tour(&self) -> bool {
-        crate::app_commands::video_tour_url().is_some()
+        ardia_state::commands::offers_video_tour()
     }
 
     fn navigation_steps(
@@ -1413,6 +1377,11 @@ impl UiHost for AppCoordinator {
         self.take_over_handoff_now(&tab, &id);
     }
 
+    fn agent_holds_in(&self, state: &ardia_state::BrowserState, tab_id: &TabId) -> bool {
+        crate::control_tabs::held_by_cli(tab_id)
+            && crate::control_methods::eligible_tab(state, tab_id.as_str())
+    }
+
     fn agent_holds(&self, tab_id: &TabId) -> bool {
         self.agent_marks(tab_id)
     }
@@ -1433,6 +1402,7 @@ impl UiHost for AppCoordinator {
 
     fn note_usable_window(&self) {
         crate::telemetry_events::launch_mark_arrived();
+        self.window_became_visible();
     }
 
     fn register_gpui_window(&self, window_id: WindowId, handle: AnyWindowHandle) {
@@ -1442,6 +1412,7 @@ impl UiHost for AppCoordinator {
             let mut bridge = self.bridge.lock();
             bridge.gpui_requested.remove(&window_id);
             bridge.gpui.insert(window_id.clone(), handle);
+            bridge.mirror_escape_facts(&window_id);
         }
         let kind = self
             .store
@@ -1690,17 +1661,7 @@ impl UiHost for AppCoordinator {
     }
 
     fn tab_capture(&self, tab_id: &TabId) -> Option<ardia_ui::host_data::CaptureBadge> {
-        if self.shared_tab(tab_id) {
-            return Some(ardia_ui::host_data::CaptureBadge::Screen);
-        }
-        let access = self
-            .bridge
-            .lock()
-            .runtime(tab_id)
-            .media_access
-            .unwrap_or_default();
-        let screen = access.screen || self.shows_popup_screen_capture(tab_id);
-        ardia_ui::host_data::capture_badge(access.camera, access.microphone, screen)
+        self.capture_badge_for(tab_id)
     }
 
     fn pin_dialog_open(&self, window_id: &WindowId) -> bool {
@@ -1814,6 +1775,10 @@ impl UiHost for AppCoordinator {
         crate::page_swipe::haptic(haptic);
     }
 
+    fn detent_haptic(&self, fallback: SwipeHaptic, weight: DetentWeight) {
+        crate::page_swipe::detent(fallback, weight);
+    }
+
     fn page_scroll(
         &self,
         window_id: &WindowId,
@@ -1828,8 +1793,7 @@ impl UiHost for AppCoordinator {
     }
 
     fn settings_pane_shown(&self, pane: Option<&'static str>) {
-        crate::webui_pages::settings_shown(pane);
-        platform::settings_pane_shown(pane);
+        self.note_settings_pane(pane);
     }
 
     fn unregister_gpui_window(&self, window_id: WindowId) {

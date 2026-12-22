@@ -149,7 +149,7 @@ fn answer_parsed(
                 .upgrade()
                 .is_some_and(|c| c.control_admits(connection, &method).is_ok()))
     {
-        return reply(id, Ok(ardia_profile::snapshot_json()));
+        return reply(id, Ok(ardia_profile::trace::flight::profile()));
     }
     let Some(coordinator) = coordinator.upgrade() else {
         return reply(
@@ -184,15 +184,13 @@ fn answer_parsed(
     let usage = method == "workspace" && params.get("usage") == Some(&Value::Bool(true));
     let answers_later = crate::control_ops::table::find(&method)
         .filter(|entry| matches!(entry.run, crate::control_ops::table::Run::Later(_)));
-    let waits = coordinator.control_wait(
-        if let Some(wait) = answers_later.and_then(|entry| entry.wait) {
-            wait
-        } else if socket_family == "cli_socket_calls_workspace" {
-            APPLY_TIMEOUT
-        } else {
-            ANSWER_TIMEOUT
-        },
-    );
+    let waits = if let Some(wait) = answers_later.and_then(|entry| entry.wait) {
+        wait
+    } else if socket_family == "cli_socket_calls_workspace" {
+        APPLY_TIMEOUT
+    } else {
+        ANSWER_TIMEOUT
+    };
     let ticket =
         crate::request_ticket::Ticket::admitted(coordinator.clock(), waits, abandoned.clone());
     if let Some(entry) = answers_later {
@@ -375,6 +373,7 @@ pub(crate) fn connection_ended(connection: u64, coordinator: &Weak<AppCoordinato
         coordinator.post(move |coordinator| {
             crate::control_ops::devtools::close_for(coordinator, connection, &owner);
             crate::control_ops::windows::close_private_windows_of(coordinator, connection);
+            crate::control_ops::tab_fork::close_clones_of(coordinator, connection);
             coordinator.with_program_control(|book| book.closed(connection));
             coordinator.end_handoffs_for(connection);
             coordinator.forget_agent_inputs(connection);

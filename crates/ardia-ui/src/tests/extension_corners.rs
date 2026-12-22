@@ -27,9 +27,11 @@ fn settle(browser: &Browser, cx: &mut TestAppContext) {
 fn popup(size: (f32, f32)) -> ExtensionPopupView {
     ExtensionPopupView {
         extension_id: "a".into(),
+        anchor: None,
         name: "Alpha".into(),
         view: Some(handle_of(0x5000)),
         size,
+        content_scale: None,
         sized: true,
     }
 }
@@ -115,6 +117,111 @@ fn popup_body(browser: &Browser, cx: &mut TestAppContext) -> Bounds<Pixels> {
         point(card.left() + border, card.top() + border),
         point(card.right() - border, card.bottom() - border),
     )
+}
+
+#[gpui::test]
+fn split_site_extension_uses_the_clicked_tile_and_its_tab(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = Browser::open_with(cx, |host| {
+        host.set_extensions(vec![crate::host_data::ExtensionItem {
+            id: "a".into(),
+            name: "Alpha".into(),
+            enabled: true,
+            pinned: true,
+            ..Default::default()
+        }]);
+        host.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("addressBar", "toolbar")
+                .set("addressBarButtons", "always"),
+            from_sync: false,
+        });
+    });
+    let left = browser.new_tab(cx, "https://left.test/");
+    let right = browser.new_tab(cx, "https://right.test/");
+    browser.split_tabs(
+        cx,
+        vec![left.clone(), right],
+        ardia_state::model::Orientation::Horizontal,
+    );
+    browser.act(cx, Action::ActivateTab { tab: left.clone() });
+    browser.redraw(cx);
+    crate::popovers::extensions::record_anchor(
+        &browser.window,
+        "a",
+        Bounds::new(point(px(900.0), px(4.0)), size(px(24.0), px(24.0))),
+    );
+    browser.set_popover(cx, Some(Popover::SiteControls));
+    settle(&browser, cx);
+    let tile = browser.drawn(cx, "site-extension:a");
+    browser.click_at(cx, tile.center());
+    assert!(browser.host.calls().contains(&HostCall::Extension {
+        tab: left,
+        extension: "a".into(),
+    }));
+    browser.host.set_extension_popup(
+        browser.window.clone(),
+        Some(ExtensionPopupView {
+            anchor: Some(browser.host.take_extension_anchor().expect("tile anchor")),
+            ..popup((150.0, 100.0))
+        }),
+    );
+    settle(&browser, cx);
+    let popup = browser.drawn(cx, "extension-popup");
+    assert!(popup.top() > tile.center().y);
+    assert!(popup.right() <= tile.right());
+}
+
+#[gpui::test]
+fn native_site_extension_uses_the_native_tile_bounds(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = Browser::open_with(cx, |host| {
+        host.set_extensions(vec![crate::host_data::ExtensionItem {
+            id: "a".into(),
+            name: "Alpha".into(),
+            enabled: true,
+            ..Default::default()
+        }]);
+        host.set_native_popovers(true);
+    });
+    let tab = browser.new_tab(cx, "https://left.test/");
+    browser.set_popover(cx, Some(Popover::SiteControls));
+    browser.redraw(cx);
+    let event =
+        crate::native_popover::PopoverEvent::parse("press-at:[200,80,30,20]:site-extension:a")
+            .expect("native extension event");
+    browser.host.popover_event(event);
+    cx.run_until_parked();
+    assert!(browser.host.calls().contains(&HostCall::Extension {
+        tab,
+        extension: "a".into(),
+    }));
+    browser.host.set_extension_popup(
+        browser.window.clone(),
+        Some(ExtensionPopupView {
+            anchor: Some(
+                browser
+                    .host
+                    .take_extension_anchor()
+                    .expect("native tile anchor"),
+            ),
+            ..popup((150.0, 100.0))
+        }),
+    );
+    settle(&browser, cx);
+    let anchored = browser.drawn(cx, "extension-popup");
+    assert!((f32::from(anchored.right()) - 230.0).abs() <= 1.0);
+    assert!(
+        (f32::from(anchored.top()) - 100.0 - crate::popovers::extensions::POPUP_GAP).abs() <= 1.0
+    );
+    browser
+        .host
+        .set_extension_popup(browser.window.clone(), None);
+    browser
+        .host
+        .set_extension_popup(browser.window.clone(), Some(popup((150.0, 100.0))));
+    settle(&browser, cx);
+    assert_ne!(browser.drawn(cx, "extension-popup"), anchored);
 }
 
 #[gpui::test]
@@ -390,6 +497,7 @@ fn an_extension_side_panel_clips_its_page_to_the_card_bottom_corners(cx: &mut Te
             title: "Alpha".into(),
             icon: None,
             view: Some(handle_of(0x6000)),
+            opened: 0,
         }),
     );
     settle(&browser, cx);
@@ -480,6 +588,7 @@ fn open_side_panel(browser: &Browser, raw: usize) {
             title: "Alpha".into(),
             icon: None,
             view: Some(handle_of(raw)),
+            opened: 0,
         }),
     );
 }
@@ -667,4 +776,48 @@ fn an_open_extension_popup_follows_the_appearance_behind_its_page(cx: &mut TestA
     assert_one_card_layer(&popup_body_fills(&browser, cx), dark, "dark again");
     assert_page_background(&browser, cx, "extension-popup");
     motion_clock::run_freely();
+}
+
+#[gpui::test]
+fn a_popup_the_engine_draws_at_a_larger_scale_gets_a_card_that_holds_all_of_it(
+    cx: &mut TestAppContext,
+) {
+    let _clock = SteppedClock::start();
+    let browser = Browser::open(cx);
+    let window_scale = cx.in_window(browser.handle.into(), |_, window, _| window.scale_factor());
+    for (content_scale, grows) in [
+        (None, 1.0),
+        (Some(window_scale), 1.0),
+        (Some(window_scale * 1.25), 1.25),
+    ] {
+        browser.host.set_extension_popup(
+            browser.window.clone(),
+            Some(ExtensionPopupView {
+                content_scale,
+                ..popup((240.0, 300.0))
+            }),
+        );
+        assert_eq!(
+            browser
+                .host
+                .extension_popup(&browser.window)
+                .and_then(|popup| popup.content_scale),
+            content_scale,
+            "the host hands back the scale the engine reported"
+        );
+        settle(&browser, cx);
+        let body = popup_body(&browser, cx);
+        for (drawn, page) in [(body.size.width, 240.0), (body.size.height, 300.0)] {
+            let drawn = f32::from(drawn);
+            let needed = page * grows;
+            assert!(
+                drawn >= needed - 1e-3,
+                "{content_scale:?}: card body {drawn} is smaller than the page's {needed} points"
+            );
+            assert!(
+                drawn <= needed + 1.0,
+                "{content_scale:?}: card body {drawn} is more than a point larger than the page's {needed}"
+            );
+        }
+    }
 }

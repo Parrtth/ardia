@@ -22,11 +22,16 @@ on:
         type: string
         default: ""
       runner:
-        description: ubuntu (GitHub ubuntu-24.04), macos (GitHub macos-26), windows (GitHub windows-latest, x64) or windows-arm (GitHub windows-11-arm, Arm64)
+        description: ubuntu (GitHub ubuntu-24.04), macos (GitHub macos-26), macos-15 (GitHub macos-15), windows (GitHub windows-latest, x64) or windows-arm (GitHub windows-11-arm, Arm64)
         required: false
         type: choice
-        options: [macos, ubuntu, windows, windows-arm]
+        options: [macos, macos-15, ubuntu, windows, windows-arm]
         default: macos
+      downloads:
+        description: Artifacts of this repository's other runs, as RUN_ID/NAME separated by single spaces, put in $AGENT_DOWNLOADS/RUN_ID/NAME before the command starts
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -34,8 +39,11 @@ permissions:
 jobs:
   run:
     name: Command
-    runs-on: ${{ inputs.runner == 'ubuntu' && 'ubuntu-24.04' || inputs.runner == 'windows' && 'windows-latest' || inputs.runner == 'windows-arm' && 'windows-11-arm' || 'macos-26' }}
+    runs-on: ${{ inputs.runner == 'ubuntu' && 'ubuntu-24.04' || inputs.runner == 'windows' && 'windows-latest' || inputs.runner == 'windows-arm' && 'windows-11-arm' || inputs.runner == 'macos-15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 120
+    permissions:
+      actions: read
+      contents: read
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
@@ -46,6 +54,7 @@ jobs:
       AGENT_NONCE: ${{ inputs.nonce }}
       AGENT_COMMAND: ${{ inputs.command }}
       AGENT_ARTIFACT: ${{ inputs.artifact }}
+      AGENT_DOWNLOAD_LIST: ${{ inputs.downloads }}
       AGENT_RUST_HOST: ${{ inputs.runner == 'windows' && 'x86_64-pc-windows-msvc' || inputs.runner == 'windows-arm' && 'aarch64-pc-windows-msvc' || '' }}
     defaults:
       run:
@@ -58,6 +67,18 @@ jobs:
           if [ -n "$AGENT_ARTIFACT" ]; then
             [[ "$AGENT_ARTIFACT" != /* && "$AGENT_ARTIFACT" != *..* ]] || { echo "::error::artifact must be a path inside the repository"; exit 1; }
           fi
+          if [ -n "$AGENT_DOWNLOAD_LIST" ]; then
+            one='[0-9]{1,20}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}'
+            [[ "$AGENT_DOWNLOAD_LIST" =~ ^$one(\ $one)*$ ]] || { echo "::error::downloads must be RUN_ID/NAME separated by single spaces"; exit 1; }
+          fi
+      - name: Download artifacts of other runs
+        if: inputs.downloads != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for wanted in $AGENT_DOWNLOAD_LIST; do
+            gh run download "${wanted%%/*}" -R "$GITHUB_REPOSITORY" -n "${wanted#*/}" -D "$RUNNER_TEMP/agent-downloads/$wanted"
+          done
       - name: Line endings as committed
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
@@ -70,7 +91,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .agent-check-tools
-          sparse-checkout: /scripts/ci/
+          sparse-checkout: |
+            /scripts/ci/
+            /scripts/linux/apt-install.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - run: echo /.agent-check-tools/ >> .git/info/exclude
@@ -84,9 +107,12 @@ jobs:
         run: |
           channel=""
           if [ -f rust-toolchain.toml ]; then channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml); fi
-          echo "main=$PREFIX${XCODE:+-$XCODE}-rust-${channel:-default}-main" >> "$GITHUB_OUTPUT"
+          echo "main=$PREFIX-rust-${channel:-default}-main" >> "$GITHUB_OUTPUT"
+          if [ -n "${XCODE:-}" ]; then
+            echo "legacy_main=$PREFIX-$XCODE-rust-${channel:-default}-main" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && inputs.runner != 'macos-15'
         with:
           path: |
             ~/.cargo/registry/index
@@ -96,10 +122,12 @@ jobs:
           key: ${{ steps.cargo-cache.outputs.main }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
           restore-keys: |
             ${{ steps.cargo-cache.outputs.main }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            ${{ steps.cargo-cache.outputs.legacy_main && format('{0}-{1}-', steps.cargo-cache.outputs.legacy_main, hashFiles('rust-toolchain.toml', 'Cargo.lock')) || '' }}
             ${{ steps.cargo-cache.outputs.main }}-
+            ${{ steps.cargo-cache.outputs.legacy_main && format('{0}-', steps.cargo-cache.outputs.legacy_main) || '' }}
       - name: Exclude Rust and the workspace from Windows Defender
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: powershell
         run: |
           $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (Join-Path $env:USERPROFILE ".cargo"), (Join-Path $env:USERPROFILE ".rustup")) | Where-Object { $_ } | Select-Object -Unique
           $processes = @("tar.exe", "zstd.exe", "cargo.exe", "rustc.exe", "rustup.exe", "rustdoc.exe", "clippy-driver.exe", "build-script-build.exe", "lld-link.exe", "link.exe", "cl.exe")
@@ -108,23 +136,6 @@ jobs:
           } catch {
             Write-Host "Defender exclusions unavailable: $($_.Exception.Message)"
           }
-      - id: windows-cache
-        if: inputs.runner == 'windows'
-        run: |
-          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
-          echo "prefix=gpui-windows-v4-rust-${channel:-default}-main" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        if: inputs.runner == 'windows'
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.windows-cache.outputs.prefix }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: |
-            ${{ steps.windows-cache.outputs.prefix }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
-            ${{ steps.windows-cache.outputs.prefix }}-
       - id: packages
         if: inputs.runner == 'ubuntu'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -133,7 +144,7 @@ jobs:
           key: gpui-ubuntu-2404-dev-packages-${{ runner.arch }}-${{ hashFiles('.agent-check-tools/scripts/ci/gpui-linux-dev-packages.sh') }}-main
       - name: Linux dev packages
         if: inputs.runner == 'ubuntu'
-        run: .agent-check-tools/scripts/ci/gpui-linux-dev-packages.sh "$RUNNER_TEMP/gpui-apt"
+        run: .agent-check-tools/scripts/ci/gpui-linux-dev-packages.sh --runtime "$RUNNER_TEMP/gpui-apt"
       - name: Toolchain
         run: |
           RUSTUP_INIT_HOST="$AGENT_RUST_HOST" .agent-check-tools/scripts/ci/rustup.sh
@@ -184,20 +195,32 @@ jobs:
           npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/ast-grep" @ast-grep/cli@0.51.3
           echo "$RUNNER_TEMP/ast-grep/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Run
+        id: command
+        env:
+          AGENT_DOWNLOADS: ${{ runner.temp }}/agent-downloads
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            exec dbus-run-session -- bash -c 'printf ardia-ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec bash -c "$AGENT_COMMAND"'
+            exec dbus-run-session -- bash -c "printf ardia-ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec bash -c \"\$AGENT_COMMAND\""
           fi
           exec bash -c "$AGENT_COMMAND"
       - name: Pack the artifact
-        if: inputs.artifact != ''
+        id: pack
+        if: ${{ !cancelled() && inputs.artifact != '' && steps.command.outcome != 'skipped' }}
+        env:
+          AGENT_ARTIFACT_LIMIT_MB: "1024"
         run: |
           [ -e "$AGENT_ARTIFACT" ] || { echo "::error::the command made no $AGENT_ARTIFACT"; exit 1; }
           packed="$RUNNER_TEMP/artifact.tgz"
           if [ "$RUNNER_OS" = Windows ]; then packed="$(cygpath -u "$RUNNER_TEMP")/artifact.tgz"; fi
           if [ -d "$AGENT_ARTIFACT" ]; then tar -czf "$packed" -C "$AGENT_ARTIFACT" .; else tar -czf "$packed" -C "$(dirname "$AGENT_ARTIFACT")" "$(basename "$AGENT_ARTIFACT")"; fi
+          megabytes=$(($(wc -c < "$packed") >> 20))
+          if ((megabytes >= AGENT_ARTIFACT_LIMIT_MB)); then
+            echo "::error::$AGENT_ARTIFACT packs to $megabytes MB; the limit is $AGENT_ARTIFACT_LIMIT_MB MB. Its largest parts:"
+            du -ak "$AGENT_ARTIFACT" | sort -rn | sed -n 1,10p
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: inputs.artifact != ''
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
         with:
           name: agent-check-${{ inputs.nonce }}
           path: ${{ runner.temp }}/artifact.tgz

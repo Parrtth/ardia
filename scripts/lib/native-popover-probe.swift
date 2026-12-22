@@ -16,6 +16,76 @@ final class PopoverTestApp: NSApplication {
 
 @main
 struct NativePopoverProbe {
+  static func checkButtonInsets(_ button: FlatButton, row: DownloadRow, style: PopoverStyle) {
+    let box = button.convert(button.bounds, to: row)
+    let trailing = row.bounds.maxX - box.maxX
+    precondition(box.size == NSSize(width: style.buttonSide, height: style.buttonSide))
+    precondition(abs(box.minY - trailing) <= 0.5)
+    precondition(abs(row.bounds.maxY - box.maxY - trailing) <= 0.5)
+    precondition(button.layer?.cornerRadius == style.buttonRadius)
+  }
+
+  static func checkShownChrome(_ kind: String, width: CGFloat) {
+    let popover = PopoverHost.shared.popover!
+    precondition(!popover.animates, "\(kind) must open and close without a transition")
+    let content = popover.contentViewController!.view
+    let frame = content.superview!
+    content.window?.layoutIfNeeded()
+    let body = content.subviews.first!
+    precondition(body.frame.height >= body.fittingSize.height, "\(kind) body squashed to \(body.frame.height)")
+    precondition(content.safeAreaRect.width == width, "\(kind) body is \(content.safeAreaRect.width) wide, wanted \(width)")
+    guard #available(macOS 14.0, *) else { return }
+    let fill = content.layer?.backgroundColor
+    precondition(popover.hasFullSizeContent && content.frame == frame.bounds, "\(kind) fill must reach under the arrow")
+    precondition(fill?.alpha == 1, "\(kind) without glass must keep its opaque fill")
+    let insets = content.safeAreaInsets
+    precondition(min(insets.top, insets.bottom) > 0, "\(kind) must leave the arrow clear of its body")
+  }
+
+  static func checkSiteStyle() {
+    let json = #"""
+      {"width":288,"inset":16,"rowPadding":10,"rowRadius":5,"iconGap":10,"glyph":13,
+       "controlRadius":7,"actionHeight":34,"compactHeight":32,"tileGap":8,
+       "settingHeight":42,"settingBadge":28,"downloadHeight":40,"footerHeight":32,"footerRadius":11,
+       "fileIcon":24,"buttonSide":24,"buttonRadius":3,"tileFill":[0,0,0,0.07],
+       "tileHover":[0,0,0,0.12],"tilePressed":[0,0,0,0.18],"rowHover":[0,0,0,0.05],
+       "buttonHover":[0,0,0,0.15],"buttonPressed":[0,0,0,0.25]}
+      """#
+    let style = try! JSONDecoder().decode(PopoverStyle.self, from: Data(json.utf8))
+    let body = SiteBody(
+      actions: [SiteAction(id: "copy", symbol: "link", title: "Copy", on: false)],
+      extensions: [SiteExtension(id: "tool", name: "Tool", symbol: "shield", icon: nil)],
+      manage: "manage",
+      rows: [SiteRow(id: "camera", symbol: "video", title: "Camera", value: "Ask", on: false, clickable: true)],
+      chip: SiteChip(id: "info", symbol: "lock", title: "Secure", tone: "normal"), more: "more")
+    var actions: [String] = []
+    let panel = SitePanel(
+      body: body, press: { actions.append($0) },
+      pressExtension: { id, _ in actions.append(id) },
+      secondary: { actions.append($0) }, style: style)
+    let controller = panel.makeController(glass: false)
+    let root = controller.view
+    root.layoutSubtreeIfNeeded()
+    func all(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(all) }
+    let views = all(root)
+    let buttons = views.compactMap { $0 as? FlatButton }
+    let tile = buttons.first { $0.toolTip == "Tool" }!
+    let action = buttons.first { $0.toolTip == "Copy" }!
+    let more = buttons.first { $0.toolTip == "More Site Controls" }!
+    let row = views.compactMap { $0 as? HoverRow }.first!
+    precondition(root.bounds.width == style.width)
+    precondition(action.bounds.height == style.actionHeight && tile.bounds.height == style.compactHeight)
+    precondition(action.layer?.cornerRadius == style.controlRadius && tile.layer?.cornerRadius == style.controlRadius)
+    precondition(more.layer?.cornerRadius == style.compactHeight / 2)
+    precondition(row.radius == style.rowRadius && row.bounds.height == style.settingHeight)
+    precondition(action.hoverFill == style.tileHover.color && action.pressedFill == style.tilePressed.color)
+    action.performClick(nil)
+    tile.onSecondary?()
+    row.onClick?()
+    more.performClick(nil)
+    precondition(actions == ["copy", "tool", "camera", "more"])
+  }
+
   static func checkDownloadGestures(_ window: NSWindow) {
     let json = #"""
       {"items":[{"id":"1","name":"report.pdf","status":"1 KB","path":"/report.pdf",
@@ -61,7 +131,8 @@ struct NativePopoverProbe {
     send(.leftMouseUp, dx: 1)
     send(.rightMouseDown)
     send(.rightMouseUp)
-    let reveal = find(ClosureButton.self, in: row)!
+    let reveal = find(FlatButton.self, in: row)!
+    checkButtonInsets(reveal, row: row, style: panel.style)
     reveal.alphaValue = 1
     let center = reveal.convert(NSPoint(x: reveal.bounds.midX, y: reveal.bounds.midY), to: row.superview)
     precondition(row.hitTest(center) === reveal)
@@ -100,6 +171,53 @@ struct NativePopoverProbe {
     }
   }
 
+  static func checkDownloadStates() {
+    func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+    for state in ["empty", "starting", "active", "paused", "blocked", "failed", "canceled", "deleted", "finished"] {
+      let progress = ["starting", "active", "paused"].contains(state)
+      let live = progress || state == "blocked"
+      let item = DownloadItem(
+        id: "test", name: state == "starting" ? "Preparing…" : "Example.pdf", status: state,
+        path: "", identity: nil, progress: progress ? 0.3 : nil, paused: state == "paused",
+        blocked: state == "blocked", done: state == "finished", exists: state != "deleted", downloading: live)
+      let clearable = !live && state != "empty"
+      let body = DownloadsBody(
+        items: state == "empty" ? [] : [item], clearable: clearable, clear: "clear", all: "all")
+      for glass in [false, true] {
+        var actions: [String] = []
+        let panel = DownloadsPanel(body: body, press: { actions.append($0) }, secondary: { _ in })
+        let controller = panel.makeController(glass: glass)
+        controller.view.layoutSubtreeIfNeeded()
+        let children = views(controller.view)
+        let rows = children.compactMap { $0 as? DownloadRow }
+        precondition(rows.count == body.items.count)
+        precondition(children.contains { $0 is NSProgressIndicator } == progress)
+        let buttons = children.compactMap { $0 as? NSButton }
+        precondition(buttons.contains { $0.title == "Clear" } == clearable)
+        if let row = rows.first {
+          let controls = views(row).compactMap { $0 as? NSButton }
+          let names = controls.map { $0.toolTip ?? $0.title }
+          if progress {
+            precondition(names == [item.paused ? "Resume" : "Pause", "Cancel"])
+          } else if item.blocked {
+            precondition(names == ["Keep", "Discard"])
+          } else {
+            precondition(names == (item.done ? ["Show in Finder"] : []))
+          }
+        } else {
+          precondition(children.contains { ($0 as? NSTextField)?.stringValue == "No downloads yet" })
+        }
+        let footer = buttons.first { $0.toolTip == "View all downloads" } as! FlatButton
+        footer.hovering = true
+        footer.highlight(true)
+        precondition(footer.layer?.cornerRadius == panel.style.footerRadius)
+        footer.highlight(false)
+        footer.fire()
+        precondition(actions == ["all"])
+      }
+    }
+  }
+
   static func checkDownloadHistory(_ window: NSWindow) {
     let items = (0..<240).map { (index: Int) -> DownloadItem in
       DownloadItem(
@@ -132,6 +250,13 @@ struct NativePopoverProbe {
       if let match = view as? T { return [match] }
       return view.subviews.flatMap { descendants(type, in: $0) }
     }
+    let footer = descendants(FlatButton.self, in: controller.view).first { $0.toolTip == "View all downloads" }!
+    let bounds = footer.convert(footer.bounds, to: controller.view)
+    let inset = panel.style.inset - panel.style.rowPadding
+    precondition(footer.layer?.cornerRadius == 12)
+    precondition(footer.layer?.cornerCurve == .continuous)
+    precondition(bounds.minX == inset && controller.view.bounds.maxX - bounds.maxX == inset)
+    precondition(bounds.minY == inset && bounds.height == panel.style.footerHeight)
     let scroll = descendants(NSScrollView.self, in: controller.view).first!
     let document = scroll.documentView!
     func shownRows() -> [DownloadRow] {
@@ -146,7 +271,9 @@ struct NativePopoverProbe {
     DispatchQueue.main.async { drained = true }
     while !drained { RunLoop.main.run(mode: .default, before: .distantFuture) }
     let first = shownRows()
-    precondition(first.contains { $0.accessibilityLabel() == "Report 0.pdf, 2 MB" })
+    let active = first.first { $0.accessibilityLabel() == "Report 0.pdf, 2 MB" }!
+    let cancel = descendants(FlatButton.self, in: active).first { $0.toolTip == "Cancel" }!
+    checkButtonInsets(cancel, row: active, style: panel.style)
     var updated = items
     updated[0] = DownloadItem(
       id: "0", name: "Report 0.pdf", status: "3 MB", path: "", identity: nil,
@@ -172,6 +299,8 @@ struct NativePopoverProbe {
     precondition(app.keyWindow == nil)
     precondition(!app.anchor.isVisible)
     app.selected = app.anchor
+    checkSiteStyle()
+    checkDownloadStates()
     checkDownloadHistory(AnchorWindow(
       contentRect: NSRect(x: 0, y: 0, width: 300, height: 458),
       styleMask: [.borderless], backing: .buffered, defer: false))
@@ -268,9 +397,9 @@ struct NativePopoverProbe {
         {"kind":"\(kind)","body":\(body),"anchor":[10,\(y),30,30],"edge":"above","dark":false,"glass":false}
         """
       }
-      func show() {
+      func show(from window: NSWindow? = nil) {
         app.events = []
-        app.selected = app.anchor
+        app.selected = window ?? app.anchor
         ardiaPopoverShow(payload(y: 530), context, nil) { context, text in
           let app = Unmanaged<PopoverTestApp>.fromOpaque(context!).takeUnretainedValue()
           app.events.append(String(cString: text!))
@@ -287,11 +416,25 @@ struct NativePopoverProbe {
       app.anchor.orderBack(nil)
       show()
       precondition(app.events.isEmpty, "\(kind) must open before switching windows")
+      checkShownChrome(kind, width: kind == "site" ? 288 : 300)
+      ardiaPopoverUpdate(payload(y: 520).replacingOccurrences(of: "\"dark\":false", with: "\"dark\":true"))
+      checkShownChrome(kind, width: kind == "site" ? 288 : 300)
       app.selected = NSWindow()
       app.anchor.keyRequests = 0
       NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: app)
       precondition(app.events == ["closed"], "\(kind) must close on deactivation")
       precondition(app.anchor.keyRequests == 0, "\(kind) must not take focus back from another window")
+
+      let dialog = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 370, height: 182),
+        styleMask: [.titled], backing: .buffered, defer: false)
+      dialog.isReleasedWhenClosed = false
+      app.anchor.beginSheet(dialog)
+      for window in [app.anchor, dialog] {
+        show(from: window)
+        precondition(app.events == ["closed"], "\(kind) must not cover a dialog")
+      }
+      app.anchor.endSheet(dialog)
       app.anchor.orderOut(nil)
     }
   }

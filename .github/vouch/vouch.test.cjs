@@ -1,3 +1,4 @@
+const { requirePackage } = require("../../scripts/lib/packages.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -947,7 +948,7 @@ const REPOSITORY = "ardia-browser/ardia";
 const DEFAULT_PULL_ACTIONS = ["opened", "synchronize", "reopened"];
 
 function pullRequestWorkflows() {
-  const YAML = require("yaml");
+  const YAML = requirePackage("yaml");
   return fs
     .readdirSync(WORKFLOWS_DIR)
     .filter((file) => /\.ya?ml$/.test(file))
@@ -977,18 +978,18 @@ function vouchGateJob(job) {
   return (job.steps || []).some((step) => String((step.with && step.with.script) || "").includes("vouch.gate("));
 }
 
-function simulateRun(doc, { fork, action, vars, gateRun }) {
+function simulateRun(doc, { fork, action, vars, gateRun, labels = [], base = "main" }) {
   const pullRequest = {
     number: 4242,
     changed_files: 12,
     head: { ref: "patch-1", sha: "f".repeat(40), repo: { full_name: fork ? "stranger/ardia" : REPOSITORY } },
-    base: { ref: "main", repo: { full_name: REPOSITORY } },
+    base: { ref: base, repo: { full_name: REPOSITORY } },
     user: { login: fork ? "stranger" : "maintainer" },
-    labels: [],
+    labels: labels.map((name) => ({ name })),
   };
   const event = { action, pull_request: pullRequest, repository: { full_name: REPOSITORY, default_branch: "main" } };
   if (action === "edited") event.changes = vars.baseChanged ? { base: { ref: { from: "release" } } } : { title: { from: "old" } };
-  const github = { event_name: "pull_request", event, repository: REPOSITORY, ref: "refs/pull/4242/merge", head_ref: "patch-1", base_ref: "main", actor: pullRequest.user.login };
+  const github = { event_name: "pull_request", event, repository: REPOSITORY, ref: "refs/pull/4242/merge", head_ref: "patch-1", base_ref: base, actor: pullRequest.user.login };
   const jobs = doc.jobs || {};
   const results = new Map();
   const ran = [];
@@ -1031,6 +1032,20 @@ test("the workflow simulation reads job conditions the way GitHub Actions does",
   assert.equal(jobRuns("github.event.changes.base", { github: { event: { changes: { title: {} } } } }, []), false);
 });
 
+test("a pull request with land is tested against main whatever its base, since the shepherd moving it to main starts no workflow", () => {
+  const { doc } = pullRequestWorkflows().find(({ file }) => file === "merge-check.yml");
+  for (const base of ["main", "stack/first"]) {
+    for (const action of pullActionsOf(doc)) {
+      const ran = (labels) => simulateRun(doc, { fork: false, action, vars: UNVOUCHED_VARIANTS[0], gateRun: false, labels, base });
+      assert.deepEqual([ran(["land"]), ran([])], [["merged"], []], `${action} on ${base}`);
+    }
+  }
+  for (const label of ["vouch:unvouched", "vouch:denounced"]) {
+    const ran = simulateRun(doc, { fork: true, action: "labeled", vars: UNVOUCHED_VARIANTS[0], gateRun: true, labels: ["land", "run-ci", label] });
+    assert.deepEqual(ran, ["gate"], `${label} never starts it, even with run-ci`);
+  }
+});
+
 test("an unvouched author's fork pull request runs no job in any pull_request workflow but the gates that decide it", () => {
   const workflows = pullRequestWorkflows();
   const files = workflows.map(({ file }) => file);
@@ -1040,11 +1055,31 @@ test("an unvouched author's fork pull request runs no job in any pull_request wo
   for (const { file, doc } of workflows) {
     for (const action of pullActionsOf(doc)) {
       for (const vars of UNVOUCHED_VARIANTS) {
-        const ran = simulateRun(doc, { fork: true, action, vars, gateRun: false });
-        const building = ran.filter((id) => !decisionJob(doc.jobs[id]));
+        const building = [[], ["land"]].flatMap((labels) => simulateRun(doc, { fork: true, action, vars, gateRun: false, labels })).filter((id) => !decisionJob(doc.jobs[id]));
         assert.deepEqual(building, [], `${file} runs ${building.join(", ")} for an unvouched fork pull request (${action}, vars ${JSON.stringify(vars.values)})`);
       }
     }
+  }
+});
+
+test("an edited description starts Vouch only where it can change the answer", async () => {
+  const condition = requirePackage("yaml").parse(fs.readFileSync(path.join(WORKFLOWS_DIR, "vouch-check-pr.yml"), "utf8")).jobs.vouch.if;
+  const team = fs.readFileSync(path.join(__dirname, "..", "TEAM.td"), "utf8").split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+  assert.deepEqual(JSON.parse(/fromJSON\('(\[[^']*\])'\), github\.event\.pull_request\.user\.login/.exec(condition)[1]).sort(), [...team].sort());
+  const starts = (action, login, { type = "User", labels = [] } = {}) =>
+    jobRuns(condition, { github: { event_name: "pull_request_target", event: { action, label: { name: "land" }, pull_request: { user: { login, type }, labels: labels.map((name) => ({ name })) } } } }, []);
+  for (const login of team) {
+    assert.equal(starts("edited", login), false, login);
+    assert.equal(starts("edited", login, { labels: ["not-a-bug-fix"] }), true, login);
+    for (const action of ["opened", "reopened", "synchronize", "ready_for_review", "converted_to_draft", "closed"]) assert.equal(starts(action, login), true, `${login} ${action}`);
+  }
+  assert.equal(starts("edited", "dependabot[bot]", { type: "Bot" }), false);
+  assert.equal(starts("edited", "stranger"), true);
+  for (const login of [team[0], "dependabot[bot]"]) {
+    const pull = fresh(130, login, { checks: [] });
+    const github = fakeGithub({ pulls: [pull], issues: [BUG], permissions: { [login]: "write" } });
+    await event(github, "edited", pull);
+    assert.deepEqual(ruleWrites(github), [], `${login}'s edits change nothing when Vouch does run`);
   }
 });
 
@@ -1072,7 +1107,7 @@ test("a vouch gate that lets a pull request through takes nothing away from what
   const newlyGated = ["checks.yml", "conventions.yml", "windows-engine-inputs.yml", "engine-ci.yml"];
   for (const { file, doc } of pullRequestWorkflows()) {
     const gate = vouch.gateJobOf(file);
-    const builds = (scenario) => simulateRun(doc, { ...scenario, action: "synchronize", vars: UNVOUCHED_VARIANTS[0] }).filter((id) => id !== gate);
+    const builds = (scenario) => simulateRun(doc, { ...scenario, action: "synchronize", vars: UNVOUCHED_VARIANTS[0], labels: ["land"] }).filter((id) => id !== gate);
     const trusted = builds({ fork: false, gateRun: false });
     assert.ok(trusted.some((id) => !decisionJob(doc.jobs[id])), `${file} builds nothing for a same-repository pull request`);
     assert.deepEqual(builds({ fork: true, gateRun: true }), trusted, `${file} builds the same for a let-through fork as for a same-repository pull request`);
@@ -1407,6 +1442,23 @@ test("only the newest run of each check counts", () => {
     { key: "Vouch/vouch", name: "vouch", conclusion: null, startedAt: null },
   ]);
   assert.deepEqual(checks, [{ name: "linked-issue", conclusion: "SUCCESS" }, { name: "vouch", conclusion: null }]);
+});
+
+test("a run that started as a draft gives way to the ready one, whichever started last", () => {
+  assert.equal(vouch.DRAFT_RUN, require("../land/gate.cjs").DRAFT_RUN);
+  const check = (workflow, name, conclusion, hour) => ({
+    __typename: "CheckRun", name, status: "COMPLETED", conclusion, startedAt: `2026-12-22T0${hour}:00:00Z`,
+    checkSuite: { app: { slug: "github-actions" }, workflowRun: { event: "pull_request", workflow: { name: workflow } } },
+  });
+  const read = (...nodes) => vouch.rollupChecks({ statusCheckRollup: { contexts: { nodes } } }).map(({ conclusion }) => conclusion);
+  for (const [workflow, name] of [["GPUI", "GPUI test scope"], ["Linux", "identity"], ["Windows", "identity"], ["Mobile core", "Mobile core check scope"]]) {
+    const draft = `${name}${vouch.DRAFT_RUN}`;
+    for (const [draftHour, readyHour] of [[1, 2], [2, 1]]) {
+      assert.deepEqual(read(check(workflow, draft, "FAILURE", draftHour), check(workflow, name, "SUCCESS", readyHour)), ["SUCCESS"], workflow);
+      assert.deepEqual(read(check(workflow, name, "FAILURE", readyHour), check(workflow, draft, "SUCCESS", draftHour)), ["FAILURE"], workflow);
+    }
+    assert.deepEqual(read(check(workflow, draft, "FAILURE", 1)), ["FAILURE"], `${workflow}: a draft's failure counts while it's alone`);
+  }
 });
 
 test("the bug-fix-only status is never a failure: every ruled pull request gets success", () => {

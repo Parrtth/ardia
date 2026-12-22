@@ -27,7 +27,6 @@ fn watch_channel(paths: &[PathBuf]) -> (FolderWatcher, mpsc::Receiver<Vec<String
     (watcher, rx, roots)
 }
 
-#[cfg(not(windows))]
 fn changed_paths_channel(paths: &[PathBuf]) -> (FolderWatcher, mpsc::Receiver<Vec<String>>) {
     let (tx, rx) = mpsc::channel();
     let watcher = FolderWatcher::with_changed_paths(
@@ -766,4 +765,104 @@ fn linux_non_utf8_rescan_failed_root_and_reanchoring() {
     resume.send(()).unwrap();
     expect_hit(&rx, &roots, "folder removal");
     verify_live_write(&watcher, &rx, &roots, &folder, "replacement folder write");
+}
+
+#[test]
+fn metadata_only_changes_never_wake_a_changed_paths_watcher() {
+    let (_dir, folder) = tmp_sub("Ardia Sync");
+    let folder = fs::canonicalize(folder).unwrap();
+    let (watcher, rx) = changed_paths_channel(std::slice::from_ref(&folder));
+    let file = folder.join("one.nns");
+    for metadata in [
+        notify::event::MetadataKind::Extended,
+        notify::event::MetadataKind::WriteTime,
+        notify::event::MetadataKind::Permissions,
+        notify::event::MetadataKind::Any,
+    ] {
+        noticed(
+            &watcher.shared,
+            Ok(
+                notify::Event::new(EventKind::Modify(ModifyKind::Metadata(metadata)))
+                    .add_path(file.clone()),
+            ),
+        );
+    }
+    watcher.flush();
+    let woke: Vec<String> = rx
+        .try_iter()
+        .flatten()
+        .filter(|hit| *hit == to_s(&file))
+        .collect();
+    assert!(woke.is_empty(), "metadata-only changes woke sync: {woke:?}");
+    noticed(
+        &watcher.shared,
+        Ok(notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(file.clone())),
+    );
+    watcher.flush();
+    assert!(rx.try_iter().flatten().any(|hit| hit == to_s(&file)));
+}
+
+fn modified_without_detail(watcher: &FolderWatcher, path: &Path) {
+    noticed(
+        &watcher.shared,
+        Ok(notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.to_path_buf())),
+    );
+    watcher.flush();
+}
+
+fn woke_for(rx: &mpsc::Receiver<Vec<String>>, path: &Path) -> bool {
+    rx.try_iter().flatten().any(|hit| hit == to_s(path))
+}
+
+#[test]
+fn attribute_only_modifications_never_wake_a_changed_paths_watcher() {
+    let (_dir, folder) = tmp_sub("Ardia Sync");
+    let folder = fs::canonicalize(folder).unwrap();
+    let file = folder.join("one.nns");
+    fs::write(&file, b"first").unwrap();
+    let (watcher, rx) = changed_paths_channel(std::slice::from_ref(&folder));
+    modified_without_detail(&watcher, &file);
+    assert!(woke_for(&rx, &file), "an unseen path must wake sync");
+    let writable = fs::metadata(&file).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&file, read_only).unwrap();
+    for _ in 0..3 {
+        modified_without_detail(&watcher, &file);
+        modified_without_detail(&watcher, &folder);
+    }
+    assert!(!woke_for(&rx, &file), "an attribute-only change woke sync");
+    fs::set_permissions(&file, writable).unwrap();
+    fs::write(&file, b"second, longer write").unwrap();
+    modified_without_detail(&watcher, &file);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let woke = std::iter::from_fn(|| {
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()
+    })
+    .flatten()
+    .any(|hit| hit == to_s(&file));
+    assert!(woke, "a content write must wake sync");
+}
+
+#[test]
+fn seen_content_reports_unchanged_only_for_a_repeated_identity() {
+    let (_dir, folder) = tmp_sub("seen");
+    let file = folder.join("one.nns");
+    fs::write(&file, b"one").unwrap();
+    let mut seen = super::content::SeenContent::default();
+    let identity = || super::content::ContentIdentity::of(&file);
+    assert!(!seen.unchanged(&file, identity()));
+    assert!(seen.unchanged(&file, identity()));
+    fs::write(&file, b"one two").unwrap();
+    assert!(!seen.unchanged(&file, identity()));
+    assert!(seen.unchanged(&file, identity()));
+    seen.forget(&folder);
+    assert!(!seen.unchanged(&file, identity()));
+    fs::remove_file(&file).unwrap();
+    assert!(!seen.unchanged(&file, identity()));
+    assert!(!seen.unchanged(&file, identity()));
 }

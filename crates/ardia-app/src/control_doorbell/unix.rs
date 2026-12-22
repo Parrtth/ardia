@@ -4,8 +4,7 @@ use std::sync::atomic::Ordering;
 use super::*;
 use crate::control_peer::Verdict;
 
-#[cfg_attr(target_os = "linux", path = "unix/linux.rs")]
-mod platform;
+use crate::platform::doorbell_admission as platform;
 
 impl AppCoordinator {
     pub fn admit_control_peer(
@@ -13,7 +12,7 @@ impl AppCoordinator {
         connection: u64,
         stream: &Stream,
         stop: &AtomicBool,
-    ) -> Result<Grant, Option<Outcome>> {
+    ) -> Result<Grant, Option<Refused>> {
         use std::os::fd::AsRawFd;
         let policy = self.control_policy();
         let gate = self.control_gate();
@@ -54,9 +53,10 @@ impl AppCoordinator {
             }
             _ if !self.program_control_on() => {
                 platform::refused();
-                return Err(Some(Outcome::Off));
+                return Err(Some(Outcome::Off.into()));
             }
             Verdict::Approved(key) => {
+                let carried_over = peer.approval_key().as_ref() != Some(&key);
                 let until = approvals
                     .iter()
                     .find(|a| a.key == key)
@@ -66,7 +66,11 @@ impl AppCoordinator {
                     until,
                     ..Grant::default()
                 };
-                return self.register_stream(&gate, connection, grant, stream);
+                let registered = self.register_stream(&gate, connection, grant, stream);
+                if carried_over && registered.is_ok() {
+                    ardia_telemetry::counts::count(crate::control_peer::APPROVALS_CARRIED_OVER);
+                }
+                return registered;
             }
             Verdict::Ask(key) => key,
         };
@@ -81,7 +85,7 @@ impl AppCoordinator {
             let mut state = gate.state.lock();
             if !self.program_control_on() {
                 ardia_telemetry::counts::count("cli_socket_admissions_after_off");
-                return Err(Some(Outcome::Off));
+                return Err(Some(Outcome::Off.into()));
             }
             let ring = state.doorbell.ring(connection, &peer, key, token, now);
             if !matches!(ring, Ring::Refused(_)) {
@@ -93,7 +97,7 @@ impl AppCoordinator {
             ring
         };
         match ring {
-            Ring::Refused(outcome) => return Err(Some(outcome)),
+            Ring::Refused(outcome) => return Err(Some(Refused::hearing(outcome, &peer))),
             Ring::Joined(_) => {}
             Ring::Asked(question) => self.post(move |me| {
                 let steps = me
@@ -108,9 +112,11 @@ impl AppCoordinator {
         loop {
             match admitted.recv_timeout(TICK) {
                 Ok(Admission::Open(grant)) => return Ok(grant),
-                Ok(Admission::Refused(outcome)) => return Err(Some(outcome)),
+                Ok(Admission::Refused(outcome)) => {
+                    return Err(Some(Refused::hearing(outcome, &peer)));
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(Some(Outcome::Left));
+                    return Err(Some(Outcome::Left.into()));
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -121,7 +127,7 @@ impl AppCoordinator {
                 state.doorbell.leave(connection);
                 drop(state);
                 self.control_check(&gate, &*peers);
-                return Err(Some(Outcome::Stopped));
+                return Err(Some(Outcome::Stopped.into()));
             }
             self.control_check(&gate, &*peers);
         }
@@ -143,9 +149,9 @@ impl AppCoordinator {
         connection: u64,
         grant: Grant,
         stream: &Stream,
-    ) -> Result<Grant, Option<Outcome>> {
+    ) -> Result<Grant, Option<Refused>> {
         let peer = PeerHandle::capture(stream).map_err(|_| None)?;
         self.register_live(gate, connection, grant, peer)
-            .map_err(Some)
+            .map_err(|outcome| Some(outcome.into()))
     }
 }

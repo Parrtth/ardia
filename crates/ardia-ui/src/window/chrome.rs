@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::scale::px;
 use ardia_state::tabs::Tab;
 use ardia_state::windows::BrowserWindow;
+use ardia_state::windows::Popover;
 use ardia_state::{BrowserState, TabId};
 use gpui::{
     Context, Entity, FontWeight, Hsla, IntoElement, ParentElement, Pixels, Point, Render,
@@ -24,8 +25,15 @@ pub struct ChromeUi {
     pub menu: Option<(MenuTarget, Point<Pixels>)>,
     pub rename: Option<RenameTarget>,
     pub url_hover: bool,
+    pub toolbar_url_hover: Option<TabId>,
+    pub toolbar_popover: Option<(
+        TabId,
+        Popover,
+        crate::window::hover_hold::ToolbarPopoverAnchor,
+    )>,
     pub url_buttons_hover: bool,
     pub zoom_bubble: bool,
+    pub zoom_pane: Option<TabId>,
     pub overlay_closed_epoch: u64,
     pub edge: bool,
     pub peek_hover: bool,
@@ -48,16 +56,69 @@ impl ChromeUi {
     }
 
     pub fn same_beside_a_moving_card(&self, other: &Self) -> bool {
-        let without_page = |ui: &Self| Self {
-            native_page: None,
-            ..ui.clone()
-        };
-        without_page(self) == without_page(other)
+        let Self {
+            live_feed,
+            menu,
+            rename,
+            url_hover,
+            toolbar_url_hover,
+            toolbar_popover,
+            url_buttons_hover,
+            zoom_bubble,
+            zoom_pane,
+            overlay_closed_epoch,
+            edge,
+            peek_hover,
+            sidebar_drag,
+            toast_hold,
+            new_tab_bar_unasked,
+            scale_bits,
+            snapshot_epoch,
+            a11y_active,
+            middle_tab,
+            address_press,
+            native_page: _,
+            keep_on_top,
+        } = self;
+        *live_feed == other.live_feed
+            && *menu == other.menu
+            && *rename == other.rename
+            && *url_hover == other.url_hover
+            && *toolbar_url_hover == other.toolbar_url_hover
+            && *toolbar_popover == other.toolbar_popover
+            && *url_buttons_hover == other.url_buttons_hover
+            && *zoom_bubble == other.zoom_bubble
+            && *zoom_pane == other.zoom_pane
+            && *overlay_closed_epoch == other.overlay_closed_epoch
+            && *edge == other.edge
+            && *peek_hover == other.peek_hover
+            && *sidebar_drag == other.sidebar_drag
+            && *toast_hold == other.toast_hold
+            && *new_tab_bar_unasked == other.new_tab_bar_unasked
+            && *scale_bits == other.scale_bits
+            && *snapshot_epoch == other.snapshot_epoch
+            && *a11y_active == other.a11y_active
+            && *middle_tab == other.middle_tab
+            && *address_press == other.address_press
+            && *keep_on_top == other.keep_on_top
+    }
+
+    pub fn note_window(&mut self, window: &Window) {
+        self.scale_bits = window.scale_factor().to_bits();
+        self.snapshot_epoch = window.view_cache_epoch();
+        self.a11y_active = window.is_a11y_active();
+    }
+
+    pub fn drawn_in(&self, window: &Window) -> bool {
+        self.scale_bits == window.scale_factor().to_bits()
+            && self.snapshot_epoch == window.view_cache_epoch()
+            && self.a11y_active == window.is_a11y_active()
     }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct RenderMemo {
+    pip: std::cell::OnceCell<crate::host::PipTabs>,
     pub(crate) drops: std::cell::OnceCell<crate::sidebar::drag::DropContext>,
 }
 
@@ -79,6 +140,13 @@ pub struct Chrome<'a> {
 }
 
 impl<'a> Chrome<'a> {
+    pub(crate) fn media_pip_open(&self, tab: &ardia_state::TabId) -> bool {
+        self.memo
+            .pip
+            .get_or_init(|| self.host.media_pip_tabs())
+            .contains(tab)
+    }
+
     pub fn ink(&self) -> Chrome<'a> {
         let look = self.look.ink();
         Chrome {
@@ -426,6 +494,7 @@ impl TabHoverCard {
                             crate::primitives::a11y::Role::Group,
                             "Web content has been discarded",
                         )
+                        .debug_selector(|| "hover-card-reload-row".into())
                         .mt(px(SPACE_XS))
                         .flex()
                         .items_center()
@@ -444,8 +513,12 @@ impl TabHoverCard {
                         )
                         .child(
                             div()
+                                .debug_selector(|| "hover-card-reload".into())
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(crate::primitives::tokens::type_size::caption()))
                                 .text_color(detail)
+                                .truncate()
                                 .child(crate::i18n::t("This tab needs to reload")),
                         ),
                 )
@@ -522,6 +595,273 @@ mod tests {
                 );
                 assert_eq!(read(&plain), read(&stock), "{url} from {home:?}");
             }
+        }
+    }
+
+    struct SleepingCard(Palette);
+
+    impl gpui::Render for SleepingCard {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            TabHoverCard::of_page(
+                CardPage {
+                    url: "https://chatgpt.com/",
+                    title: "ChatGPT".into(),
+                    home_url: None,
+                    sleeping: true,
+                },
+                Favicon::NewTab,
+                16.0,
+                false,
+                &self.0,
+            )
+            .body()
+        }
+    }
+
+    #[gpui::test]
+    fn the_reload_line_fills_its_row_on_one_line(cx: &mut gpui::TestAppContext) {
+        crate::scale::for_each_test_scale(|scale| {
+            let p = palette();
+            let (_, v) = cx.add_window_view(|_, _| SleepingCard(p));
+            v.run_until_parked();
+            let row = v.debug_bounds("hover-card-reload-row").expect("reload row");
+            let line = v.debug_bounds("hover-card-reload").expect("reload line");
+            assert_eq!(
+                line.right(),
+                row.right(),
+                "the line ends with its row at {scale}"
+            );
+            assert!(
+                line.size.height < px(2.0 * crate::primitives::tokens::type_size::caption()),
+                "the line stays one line high at {scale}: {:?}",
+                line.size
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod moving_card_tests {
+    use super::*;
+    use crate::window::layout::Rect;
+
+    fn cloned_without_page(ui: &ChromeUi) -> ChromeUi {
+        ChromeUi {
+            native_page: None,
+            ..ui.clone()
+        }
+    }
+
+    fn by_clone(a: &ChromeUi, b: &ChromeUi) -> bool {
+        cloned_without_page(a) == cloned_without_page(b)
+    }
+
+    fn one_field_apart() -> Vec<(&'static str, ChromeUi)> {
+        let base = ChromeUi::default;
+        let mut held = crate::popovers::toast::ToastHold::default();
+        held.hovered = Some(1);
+        let feed = Arc::new(crate::sidebar::live_folders::LiveFeed {
+            source: std::sync::Weak::new(),
+            folders: Vec::new(),
+        });
+        vec![
+            ("base", base()),
+            (
+                "live_feed",
+                ChromeUi {
+                    live_feed: Some(feed),
+                    ..base()
+                },
+            ),
+            (
+                "menu",
+                ChromeUi {
+                    menu: Some((MenuTarget::App, gpui::point(gpui::px(1.), gpui::px(2.)))),
+                    ..base()
+                },
+            ),
+            (
+                "rename",
+                ChromeUi {
+                    rename: Some(RenameTarget::Tab(TabId::new("renamed"))),
+                    ..base()
+                },
+            ),
+            (
+                "url_hover",
+                ChromeUi {
+                    url_hover: true,
+                    ..base()
+                },
+            ),
+            (
+                "url_buttons_hover",
+                ChromeUi {
+                    url_buttons_hover: true,
+                    ..base()
+                },
+            ),
+            (
+                "zoom_bubble",
+                ChromeUi {
+                    zoom_bubble: true,
+                    ..base()
+                },
+            ),
+            (
+                "overlay_closed_epoch",
+                ChromeUi {
+                    overlay_closed_epoch: 1,
+                    ..base()
+                },
+            ),
+            (
+                "edge",
+                ChromeUi {
+                    edge: true,
+                    ..base()
+                },
+            ),
+            (
+                "peek_hover",
+                ChromeUi {
+                    peek_hover: true,
+                    ..base()
+                },
+            ),
+            (
+                "sidebar_drag",
+                ChromeUi {
+                    sidebar_drag: Some(12.0),
+                    ..base()
+                },
+            ),
+            (
+                "sidebar_drag_nan",
+                ChromeUi {
+                    sidebar_drag: Some(f32::NAN),
+                    ..base()
+                },
+            ),
+            (
+                "toast_hold",
+                ChromeUi {
+                    toast_hold: held,
+                    ..base()
+                },
+            ),
+            (
+                "new_tab_bar_unasked",
+                ChromeUi {
+                    new_tab_bar_unasked: true,
+                    ..base()
+                },
+            ),
+            (
+                "scale_bits",
+                ChromeUi {
+                    scale_bits: 2.0f32.to_bits(),
+                    ..base()
+                },
+            ),
+            (
+                "snapshot_epoch",
+                ChromeUi {
+                    snapshot_epoch: (1, 0),
+                    ..base()
+                },
+            ),
+            (
+                "snapshot_atlas",
+                ChromeUi {
+                    snapshot_epoch: (0, 1),
+                    ..base()
+                },
+            ),
+            (
+                "a11y_active",
+                ChromeUi {
+                    a11y_active: true,
+                    ..base()
+                },
+            ),
+            (
+                "middle_tab",
+                ChromeUi {
+                    middle_tab: Some(TabId::new("middle")),
+                    ..base()
+                },
+            ),
+            ("address_press", base()),
+            (
+                "native_page",
+                ChromeUi {
+                    native_page: Some(Rect {
+                        x: 1.0,
+                        y: 2.0,
+                        w: 3.0,
+                        h: 4.0,
+                    }),
+                    ..base()
+                },
+            ),
+            (
+                "keep_on_top",
+                ChromeUi {
+                    keep_on_top: crate::little_ardia::KeepOnTopButton::Pinned,
+                    ..base()
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn beside_a_moving_card_matches_the_clone_and_compare_for_every_pair() {
+        let mut uis = one_field_apart();
+        let press = uis[0].1.address_press.clone();
+        for (name, ui) in uis.iter_mut() {
+            if *name != "address_press" {
+                ui.address_press = press.clone();
+            }
+        }
+        let with_page: Vec<(String, ChromeUi)> = uis
+            .iter()
+            .flat_map(|(name, ui)| {
+                let paged = ChromeUi {
+                    native_page: Some(Rect {
+                        x: 9.0,
+                        y: 9.0,
+                        w: 9.0,
+                        h: 9.0,
+                    }),
+                    ..ui.clone()
+                };
+                [
+                    (name.to_string(), ui.clone()),
+                    (format!("{name}+page"), paged),
+                ]
+            })
+            .collect();
+        for (left, a) in &with_page {
+            for (right, b) in &with_page {
+                assert_eq!(
+                    a.same_beside_a_moving_card(b),
+                    by_clone(a, b),
+                    "{left} beside {right}"
+                );
+            }
+        }
+        let base = &uis[0].1;
+        for (name, ui) in &uis[1..] {
+            assert_eq!(
+                base.same_beside_a_moving_card(ui),
+                *name == "native_page",
+                "{name} alone decides whether a moving card keeps the pane"
+            );
         }
     }
 }

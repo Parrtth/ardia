@@ -45,7 +45,7 @@ impl ToolbarPlan {
         }
         let window = c.window.id.as_str();
         let key = tab.map(|t| t.id.as_str());
-        let row = toolbar::row(c.state.settings.compact_toolbar);
+        let row = &toolbar::themed_row(c.state.settings.compact_toolbar);
         let minimum = tab
             .map(|tab| PaneBadges::new(tab, pane_owns_incognito(c, Some(tab), true)))
             .unwrap_or_default()
@@ -220,6 +220,7 @@ pub(super) fn trailing_row(
         .flex()
         .items_center()
         .gap(px(row.item_gap))
+        .when(items.bookmarks, |this| this.child(bookmarks_button(bar)))
         .when(items.cast, |this| {
             this.child(
                 div()
@@ -282,6 +283,31 @@ pub(super) fn trailing_row(
         })
 }
 
+fn bookmarks_button(bar: &Bar) -> AnyElement {
+    let c = bar.c;
+    let row = bar.row;
+    let ink = bar.ink;
+    let emit = c.emit.clone();
+    IconButton::new("toolbar-bookmarks", Icon::Bookmark, c.p)
+        .selector("toolbar-bookmarks")
+        .square(row.extension_button, row.button_radius)
+        .glyph(EXTENSION_GLYPH)
+        .color(ink.icon)
+        .fills(ink.hover, ink.pressed)
+        .tooltip(
+            crate::content::find_bar::with_shortcut(
+                "Bookmarks",
+                crate::keybindings::hint(c.state, "manageBookmarks"),
+            ),
+            c.p,
+        )
+        .on_click(move |_, window, cx| {
+            ardia_telemetry::counts::count("empty_tab_toolbar_bookmarks_opens");
+            emit.send(Msg::command("manageBookmarks"), window, cx);
+        })
+        .into_any_element()
+}
+
 fn extension_actions(
     target: gpui::Stateful<gpui::Div>,
     bar: &Bar,
@@ -291,7 +317,6 @@ fn extension_actions(
 ) -> gpui::Stateful<gpui::Div> {
     let c = bar.c;
     let row = bar.row;
-    let ink = bar.ink;
     target
         .children({
             let shown = items.actions.min(actions.len());
@@ -325,32 +350,56 @@ fn extension_actions(
             }
         })
         .when(items.overflow, |this| {
-            this.child(
-                IconButton::new("toolbar-extensions", Icon::PuzzleExtension, c.p)
-                    .observed_control(crate::press_telemetry::dead_click::EXTENSIONS)
-                    .selector("toolbar-extensions")
-                    .square(row.extension_button, row.button_radius)
-                    .glyph(EXTENSION_GLYPH)
-                    .color(ink.icon)
-                    .fills(ink.hover, ink.pressed)
-                    .tooltip("Extensions", c.p)
-                    .on_click({
-                        let emit = c.emit.clone();
-                        let pressed = bar.pressed;
-                        move |event, window, cx| {
-                            note_press(pressed);
-                            emit.send(
-                                Msg::Menu(Some((
-                                    crate::msg::MenuTarget::Extensions,
-                                    event.position(),
-                                ))),
-                                window,
-                                cx,
-                            )
-                        }
-                    }),
-            )
+            this.child(extensions_menu_button(bar, &tab.id))
         })
+}
+
+fn extensions_menu_button(bar: &Bar, tab: &ardia_state::TabId) -> AnyElement {
+    let c = bar.c;
+    let row = bar.row;
+    let ink = bar.ink;
+    let id = "toolbar-extensions";
+    let trigger = crate::window::hover_hold::ToolbarPopoverTrigger::new(c, tab, id);
+    let measured = trigger.clone();
+    let emit = c.emit.clone();
+    let pressed = bar.pressed;
+    let window_id = c.window.id.clone();
+    let tab = tab.clone();
+    div()
+        .flex_none()
+        .on_children_prepainted(move |children, window, _| {
+            if let Some(bounds) = children.first() {
+                measured.measure(*bounds, window);
+            }
+        })
+        .child(
+            IconButton::new(id, Icon::PuzzleExtension, c.p)
+                .observed_control(crate::press_telemetry::dead_click::EXTENSIONS)
+                .selector(id)
+                .square(row.extension_button, row.button_radius)
+                .glyph(EXTENSION_GLYPH)
+                .color(ink.icon)
+                .fills(ink.hover, ink.pressed)
+                .tooltip("Extensions", c.p)
+                .on_click(move |event, window, cx| {
+                    note_press(pressed);
+                    let button = trigger
+                        .anchor(event.position())
+                        .bounds(window_id.as_str(), &tab);
+                    emit.send(
+                        Msg::Menu(Some((
+                            crate::msg::MenuTarget::ToolbarExtensions(
+                                tab.clone(),
+                                button.bottom_right(),
+                            ),
+                            event.position(),
+                        ))),
+                        window,
+                        cx,
+                    )
+                }),
+        )
+        .into_any_element()
 }
 
 #[test]
@@ -366,7 +415,15 @@ fn narrow_toolbar_uses_outer_padding_before_clipping_a_plugin_button() {
         required,
         required + 30.,
     ] {
-        let mut plan = super::plan(row, width, 10., true, false, 0);
+        let mut plan = super::plan(
+            row,
+            width,
+            10.,
+            true,
+            false,
+            0,
+            super::NewTabTrail::default(),
+        );
         plan.reserve_trailing(row, 10., minimum, leading, 28);
         plan.reserve_leading(leading, minimum);
         assert_eq!(plan.leading_extra, leading);

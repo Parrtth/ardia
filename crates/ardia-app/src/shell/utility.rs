@@ -22,7 +22,7 @@ impl Shell {
         });
     }
 
-    pub(super) fn toggle_little_search(&mut self, cx: &mut App) {
+    pub(super) fn toggle_little_search(&mut self, activation: Option<&str>, cx: &mut App) {
         if let Some(handle) = self.little_search.take()
             && ardia_ui::little_search::dismiss(handle, cx)
         {
@@ -34,8 +34,11 @@ impl Shell {
         match ardia_ui::little_search::open(ui, background, cx) {
             Ok(handle) => {
                 ardia_telemetry::counts::count("little_ardia_search_bar_opens");
+                crate::window_watch::little_search_opened(handle, &self.coordinator);
                 if !background {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.activate_window_with_token(activation)
+                    });
                 }
                 self.little_search = Some(handle);
             }
@@ -63,19 +66,41 @@ impl Shell {
         self.show_utility(kind, true, cx);
     }
 
+    pub(super) fn intro_closed(&mut self, was_active: bool, cx: &mut App) {
+        let onboarding_open = self
+            .utility
+            .get(&UtilityWindowKind::Onboarding)
+            .is_some_and(|handle| cx.windows().contains(handle));
+        if crate::onboarding_launch::onboarding_takes_activation(
+            was_active,
+            onboarding_open,
+            self.coordinator.config().background,
+        ) {
+            self.raise_utility(UtilityWindowKind::Onboarding, true, cx);
+        }
+    }
+
+    fn raise_utility(&mut self, kind: UtilityWindowKind, activates: bool, cx: &mut App) -> bool {
+        let Some(handle) = self.utility.get(&kind).copied() else {
+            return false;
+        };
+        let _ = handle.update(cx, |_, window, _| {
+            crate::window_roles::float_utility(window, kind)
+        });
+        crate::window_roles::restack_utilities(&self.coordinator, cx);
+        crate::window_roles::bring_app_forward(activates, cx);
+        if ardia_ui::bring_forward_utility(handle, activates, cx) {
+            return true;
+        }
+        self.utility.remove(&kind);
+        false
+    }
+
     pub(super) fn show_utility(&mut self, kind: UtilityWindowKind, activate: bool, cx: &mut App) {
         let background = self.coordinator.config().background;
         let activates = activate && !background;
-        if let Some(handle) = self.utility.get(&kind).copied() {
-            let _ = handle.update(cx, |_, window, _| {
-                crate::window_roles::float_utility(window, kind)
-            });
-            crate::window_roles::restack_utilities(&self.coordinator, cx);
-            crate::window_roles::bring_app_forward(activates, cx);
-            if ardia_ui::bring_forward_utility(handle, activates, cx) {
-                return;
-            }
-            self.utility.remove(&kind);
+        if self.raise_utility(kind, activates, cx) {
+            return;
         }
         let ui: std::sync::Arc<dyn UiHost> = self.coordinator.clone();
         let opening = match kind {
@@ -104,6 +129,7 @@ impl Shell {
         if let Some(opening) = opening {
             opening.opened(opened.as_ref().map_or(0, |h| h.window_id().as_u64()));
         }
+
         let handle = match opened {
             Ok(handle) => {
                 crate::window_roles::bring_app_forward(activates, cx);
@@ -145,6 +171,15 @@ impl Shell {
                 }
             }
         };
+        crate::window_watch::utility_opened(handle, kind, cx);
+        if kind == UtilityWindowKind::Settings {
+            let _ = handle.update(cx, |_, window, _| {
+                crate::mouse_shortcuts::note_settings_window(
+                    handle.window_id(),
+                    crate::mouse_shortcuts::native_number_of(window),
+                );
+            });
+        }
         self.observe_utility(kind, handle, cx);
         crate::window_roles::restack_utilities(&self.coordinator, cx);
         self.utility.insert(kind, handle);

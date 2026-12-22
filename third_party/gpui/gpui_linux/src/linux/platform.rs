@@ -7,7 +7,6 @@ use std::{
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use std::{
-    ffi::OsString,
     fs::File,
     io::Read as _,
     os::fd::{AsFd, AsRawFd},
@@ -57,8 +56,37 @@ pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
 pub(crate) const KEYRING_LABEL: &str = "zed-github-account";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
-const FILE_PICKER_PORTAL_MISSING: &str =
-    "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
+const FILE_PICKER_PORTAL_MISSING: &str = "Your system has no file picker for apps. Install xdg-desktop-portal and the version for your desktop, then try again.";
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn file_picker_problem(error: ashpd::Error) -> anyhow::Error {
+    use ashpd::zbus;
+
+    let nobody_answers = |error: &zbus::Error| match error {
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
+        ),
+        zbus::Error::FDO(error) => matches!(
+            **error,
+            zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_)
+        ),
+        _ => false,
+    };
+    let missing = match &error {
+        ashpd::Error::PortalNotFound(_) => true,
+        ashpd::Error::Zbus(error) | ashpd::Error::Portal(ashpd::PortalError::ZBus(error)) => {
+            nobody_answers(error)
+        }
+        _ => false,
+    };
+    if missing {
+        anyhow!(FILE_PICKER_PORTAL_MISSING)
+    } else {
+        error.into()
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct PlatformHandlers {
@@ -130,7 +158,8 @@ impl LinuxCommon {
         let (power_sender, power_receiver) = calloop::channel::channel();
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let text_system = Arc::new(crate::linux::CosmicTextSystem::new(
+        let text_system = Arc::new(crate::linux::CosmicTextSystem::with_font_system(
+            crate::linux::font_index::font_system(),
             &crate::linux::desktop_font::desktop_ui_family(),
         ));
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
@@ -489,6 +518,7 @@ impl LinuxPlatform {
         let Some(attached) = self.attached.as_ref() else {
             return;
         };
+        let _turn = gpui::main_loop::main_loop_turn();
         match attached.event_loop.try_borrow_mut() {
             Ok(mut event_loop) => {
                 let Some(event_loop) = event_loop.as_mut() else {
@@ -948,6 +978,10 @@ impl Platform for LinuxPlatform {
             .take()
             .expect("App is already running");
         event_loop
+            .handle()
+            .insert_source(super::main_loop_phases::MainLoopPhases, |_, _, _| {})
+            .log_err();
+        event_loop
             .run(None, &mut (), |_| self.apply_pending_mode())
             .log_err();
 
@@ -1136,11 +1170,7 @@ impl Platform for LinuxPlatform {
                 {
                     Ok(request) => request,
                     Err(err) => {
-                        let result = match err {
-                            ashpd::Error::PortalNotFound(_) => anyhow!(FILE_PICKER_PORTAL_MISSING),
-                            err => err.into(),
-                        };
-                        let _ = done_tx.send(Err(result));
+                        let _ = done_tx.send(Err(file_picker_problem(err)));
                         return;
                     }
                 };
@@ -1198,13 +1228,7 @@ impl Platform for LinuxPlatform {
                     let request = match request_builder.send().await {
                         Ok(request) => request,
                         Err(err) => {
-                            let result = match err {
-                                ashpd::Error::PortalNotFound(_) => {
-                                    anyhow!(FILE_PICKER_PORTAL_MISSING)
-                                }
-                                err => err.into(),
-                            };
-                            let _ = done_tx.send(Err(result));
+                            let _ = done_tx.send(Err(file_picker_problem(err)));
                             return;
                         }
                     };
@@ -1589,28 +1613,6 @@ fn validate_xkb_context(context: xkb::Context) -> anyhow::Result<xkb::Context> {
         "libxkbcommon failed to create an XKB context"
     );
     Ok(context)
-}
-
-#[cfg(any(feature = "wayland", feature = "x11"))]
-pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::State> {
-    let mut locales = Vec::default();
-    if let Some(locale) = env::var_os("LC_CTYPE") {
-        locales.push(locale);
-    }
-    locales.push(OsString::from("C"));
-    let mut state: Option<xkb::compose::State> = None;
-    for locale in locales {
-        if let Ok(table) =
-            xkb::compose::Table::new_from_locale(cx, &locale, xkb::compose::COMPILE_NO_FLAGS)
-        {
-            state = Some(xkb::compose::State::new(
-                &table,
-                xkb::compose::STATE_NO_FLAGS,
-            ));
-            break;
-        }
-    }
-    state
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -2062,6 +2064,69 @@ async fn await_idle_sleep_prevention(
 mod tests {
     use super::*;
     use gpui::{Point, px};
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn a_desktop_without_a_file_picker_is_told_what_to_install() {
+        use ashpd::zbus::{self, fdo, message::Message};
+
+        let answered_with = |name: &str| {
+            let asked = Message::method_call("/org/freedesktop/portal/desktop", "OpenFile")
+                .unwrap()
+                .build(&())
+                .unwrap();
+            let answer = Message::error(&asked.header(), name)
+                .unwrap()
+                .build(&"not provided by any .service files")
+                .unwrap();
+            zbus::Error::from(answer)
+        };
+        let told = |error: ashpd::Error| file_picker_problem(error).to_string();
+        let unknown = "org.freedesktop.DBus.Error.ServiceUnknown";
+        for missing in [
+            ashpd::Error::Portal(ashpd::PortalError::ZBus(answered_with(unknown))),
+            ashpd::Error::Zbus(answered_with(unknown)),
+            fdo::Error::ServiceUnknown("no portal".into()).into(),
+            fdo::Error::NameHasNoOwner("no portal".into()).into(),
+        ] {
+            assert_eq!(told(missing), FILE_PICKER_PORTAL_MISSING);
+        }
+        for other in [
+            ashpd::Error::Zbus(answered_with("org.freedesktop.DBus.Error.AccessDenied")),
+            ashpd::Error::Portal(ashpd::PortalError::Failed("the disk is full".into())),
+        ] {
+            assert_ne!(told(other), FILE_PICKER_PORTAL_MISSING);
+        }
+    }
+
+    struct QuietHost;
+
+    impl crate::linux::HostLoop for QuietHost {
+        fn watch_fd(
+            &self,
+            _: std::os::fd::RawFd,
+            _: crate::linux::FdInterest,
+            _: Box<dyn FnMut()>,
+        ) -> anyhow::Result<crate::linux::HostWatch> {
+            Ok(crate::linux::HostWatch(1))
+        }
+
+        fn unwatch(&self, _: crate::linux::HostWatch) {}
+
+        fn post_task(&self, _: std::time::Duration, _: Box<dyn FnOnce()>) {}
+
+        fn request_quit(&self) {}
+    }
+
+    #[test]
+    fn each_dispatch_the_host_loop_hands_an_attached_platform_is_one_main_loop_turn() {
+        let turns = crate::linux::main_loop_phases::observed::watch();
+        let platform = LinuxPlatform::attached_shell(Rc::new(QuietHost), WindowingModes::HEADLESS);
+        platform.dispatch_attached();
+        assert_eq!(turns.since(), (1, 1));
+        platform.dispatch_attached();
+        assert_eq!(turns.since(), (2, 2));
+    }
 
     #[test]
     fn power_mode_callbacks_can_reenter_and_replace_themselves() -> anyhow::Result<()> {

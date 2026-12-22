@@ -162,9 +162,8 @@ pub(crate) fn parked_tab_snapshot_with(
         snapshot,
         id: tab.pin_key().to_owned(),
         group_id,
-        restore_from: (include_restore_from && home.is_none())
-            .then(|| tab.page.pending_restore().map(str::to_owned))
-            .flatten()
+        restore_from: (include_restore_from && home.is_none() && !tab.url.is_empty())
+            .then(|| tab.history_key().to_string())
             .filter(|_| !tab.profile_id.is_incognito()),
     }
 }
@@ -300,13 +299,6 @@ impl Tx<'_> {
         let active_pin = shown
             .filter(|t| keeps && self.s.in_pinned_container(t.id.as_str()))
             .map(|t| t.pin_key().to_owned());
-        let engine_id = |t: &Tab| {
-            if t.page.has_page() {
-                Some(t.id.clone())
-            } else {
-                t.page.pending_restore().map(TabId::new)
-            }
-        };
         Some(ClosedWindow {
             kind: crate::closed::ClosedKind::Window,
             id: self.ids.entry("cw"),
@@ -326,7 +318,7 @@ impl Tx<'_> {
                 .map(|t| ClosedWindowTab {
                     snapshot: t.snapshot(),
                     active: active.contains(&t.id),
-                    tab_id: engine_id(t),
+                    tab_id: Some(t.history_key()),
                 })
                 .collect(),
             extra: TabGroup::closed_chromium_ids(&self.s.groups, groups.iter().map(|g| &g.id)),
@@ -799,7 +791,7 @@ impl Tx<'_> {
             tab.apply_snapshot(snapshot, self.now);
             tab.profile_id = profile.clone();
             if tab.pin.is_some() && tab.pinned_url.is_none() {
-                tab.pinned_url = Some(tab.url.clone()).filter(|u| !u.is_empty());
+                tab.pinned_url = crate::tabs::pins::pin_address(&tab.url);
             }
             let wake = parked_tab
                 .restore_from
@@ -1104,6 +1096,7 @@ impl Tx<'_> {
         window: &WindowId,
         blank: &[TabId],
     ) -> Result<(), ActionError> {
+        let carried = self.groups_held_by(tabs);
         let mut shown: Vec<TabId> = Vec::new();
         for tab in tabs {
             let t = self.require_listed_tab(tab)?;
@@ -1119,6 +1112,7 @@ impl Tx<'_> {
                 }
             }
         }
+        self.land_carried_groups(window, &carried);
         if let Some(first) = shown.first() {
             self.activate(first);
         }
@@ -1134,7 +1128,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn mirrored_copy(&self, window: &WindowId, tab: &Tab) -> Option<TabId> {
+    pub(super) fn mirrored_copy(&self, window: &WindowId, tab: &Tab) -> Option<TabId> {
         self.s
             .windows
             .get(window)?

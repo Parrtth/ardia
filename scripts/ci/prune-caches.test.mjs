@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { GB, openCachedPulls, parse, plan, pullNumberOf, sweep } from "./prune-caches.mjs";
+import { GB, matchesPrefix, openCachedPulls, parse, plan, pullNumberOf, sweep } from "./prune-caches.mjs";
+import { requirePackage } from "../lib/packages.cjs";
+
+const YAML = requirePackage("yaml");
 
 const cache = (id, key, ref, createdAt) => ({ id, key, ref, size: 100, createdAt });
 const MAIN = "refs/heads/main";
@@ -13,13 +16,14 @@ const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const FREE_CACHE_GB = 10;
 const read = (path) => readFileSync(join(REPO, path), "utf8").replace(/\r\n/g, "\n");
 const cachesWorkflow = read(".github/workflows/caches.yml");
+const stripShellQuotes = (token) => token.replace(/^(['"])(.*)\1$/, "$2");
 const cachesOptions = () =>
   parse(
     cachesWorkflow
       .split("\n")
       .map((line) => line.trim())
       .filter((line) => line.startsWith("--"))
-      .flatMap((line) => line.split(" | ")[0].split(/\s+/)),
+      .flatMap((line) => line.split(" | ")[0].split(/\s+/).map(stripShellQuotes)),
     {},
   );
 
@@ -139,6 +143,7 @@ test("the Caches workflow keeps main's newest GitHub-hosted Windows verify cache
     `gpui-win-app-v4-x64-ci-package-rust-1.100.0-main-${lock}-b08695860db1`,
     `gpui-win-app-v4-arm64-release-rust-1.100.0-main-${lock}-b08695860db1`,
     `gpui-windows-v3-rust-1.100.0-main-${lock}-20261207`,
+    `gpui-windows-v4-rust-1.100.0-main-${lock}-20261221`,
     `gpui-lint-windows-v1-rust-1.100.0-main-${lock}-20261207`,
   ];
   const kept = keptKeys.map((key, index) => cache(index + 1, key, MAIN, `2026-12-07T0${index}:00:00Z`));
@@ -302,8 +307,10 @@ test("the Caches workflow prunes far enough under GitHub's free 10 GB that the l
   const total = (list) => list.reduce((sum, item) => sum + item.size, 0);
   assert.ok(total(live) > FREE_CACHE_GB * GB, "the 2026-12-11 snapshot was over the free tier and read-only");
   live.push(
-    { ...cache(100, "mobile-core-gradle-v2-1e3a437e", MAIN, "2026-12-19"), size: 2604900000 },
-    { ...cache(101, "mobile-core-android-v2-rust-1.100.0-main", MAIN, "2026-12-19"), size: 476800000 },
+    { ...cache(100, "mobile-core-gradle-v3-1e3a437e", MAIN, "2026-12-19"), size: 2604900000, lastAccessedAt: "2026-12-19T00:00:00Z" },
+    { ...cache(101, "mobile-core-android-v2-rust-1.100.0-main", MAIN, "2026-12-19"), size: 476800000, lastAccessedAt: "2026-12-19T00:00:00Z" },
+    { ...cache(102, "linux-tools-v2-main-full-e150bb524608", MAIN, "2026-12-21"), size: 1048228553, lastAccessedAt: "2026-12-21T00:00:00Z" },
+    { ...cache(103, "turbo-pr-8555", "refs/pull/8555/merge", "2026-12-21"), size: 120000000, lastAccessedAt: "2026-12-21T00:00:00Z" },
   );
   const largest = live.reduce((big, item) => (item.size > big.size ? item : big));
   const doomed = plan({ caches: live, openPulls: [8555], ...options });
@@ -320,25 +327,29 @@ test("the Caches workflow prunes far enough under GitHub's free 10 GB that the l
   assert.ok(ordinary.every((item) => !newestEvictedMain || item.lastAccessedAt >= newestEvictedMain), "ordinary main caches still follow LRU order");
 });
 
-test("the 7.5 GB ceiling leaves space for a repeat of a large mobile Gradle save", () => {
+test("the 6.5 GB ceiling leaves space for a repeat of a large mobile Gradle save", () => {
   const options = cachesOptions();
-  assert.equal(options.maxTotalBytes, 7.5 * GB);
-  const keys = ["mobile-core-gradle-v2-", "mobile-core-android-v2-", "mobile-core-android-prebuilt-", "ordinary"];
-  const caches = keys.map((key, i) => ({ ...cache(i, key, MAIN, String(i)), size: [2.605, 2.4, 2.38, 0.115][i] * GB }));
+  assert.equal(options.maxTotalBytes, 6.5 * GB);
+  const keys = ["mobile-core-gradle-v3-", "mobile-core-android-v2-", "mobile-core-android-prebuilt-", "ordinary"];
+  const caches = keys.map((key, i) => ({ ...cache(i, key, MAIN, String(i)), size: [2.605, 1.9, 1.9, 0.2][i] * GB }));
   assert.deepEqual(plan({ ...options, caches, openPulls: [] }).map((item) => item.id), [3]);
-  caches.forEach((item) => { item.size = 1.875 * GB; });
+  caches.forEach((item) => { item.size = 1.625 * GB; });
   assert.deepEqual(plan({ ...options, caches, openPulls: [] }), []);
 });
 
-test("the Caches workflow prunes at least every half hour, since a cache over the free tier blocks every save until it runs", () => {
+test("the Caches workflow prunes on a schedule at least every 15 minutes without firing no-op main push runs", () => {
+  assert.doesNotMatch(cachesWorkflow, /^  push:/m, "caches.yml does not fire on push to main");
   const crons = [...cachesWorkflow.matchAll(/- cron: "([^"]+)"/g)].map(([, cron]) => cron);
   assert.equal(crons.length, 1, "caches.yml has one schedule");
   const [minute, hour, ...rest] = crons[0].split(/\s+/);
   assert.deepEqual([hour, ...rest], ["*", "*", "*", "*"], "it runs every hour of every day");
-  const minutes = minute.split(",").map(Number).sort((one, other) => one - other);
-  assert.ok(minutes.every((value) => Number.isInteger(value) && value >= 0 && value < 60), `${minute} lists minutes`);
+  const step = /^\*\/(\d+)$/.exec(minute);
+  const minutes = step
+    ? Array.from({ length: Math.ceil(60 / Number(step[1])) }, (_, index) => index * Number(step[1])).filter((value) => value < 60)
+    : minute.split(",").map(Number).sort((one, other) => one - other);
+  assert.ok(minutes.length > 0 && minutes.every((value) => Number.isInteger(value) && value >= 0 && value < 60), `${minute} lists minutes`);
   const gaps = minutes.map((value, index) => (index ? value - minutes[index - 1] : value + 60 - minutes.at(-1)));
-  assert.ok(Math.max(...gaps) <= 30, `the longest gap between prunes is ${Math.max(...gaps)} minutes`);
+  assert.ok(Math.max(...gaps) <= 15, `the longest gap between prunes is ${Math.max(...gaps)} minutes`);
 });
 
 test("each Linux install suite keeps only its own latest main package cache", () => {
@@ -362,6 +373,7 @@ test("the Caches workflow drops Blacksmith-only mobile-core prefixes and keeps o
     "mobile-core-linux-v1-",
     "mobile-core-android-v1-",
     "mobile-core-gradle-v1-",
+    "mobile-core-gradle-v2-",
     "core-rs-exports-v1-",
     "rust-toolchain-v1-",
     "gradle-phone-",
@@ -370,6 +382,9 @@ test("the Caches workflow drops Blacksmith-only mobile-core prefixes and keeps o
     "root-node-modules-",
     "gpui-release-target-arm64-v3-",
     "gpui-release-target-x86_64-v2-",
+    "gpui-ubo-v1-",
+    "apt-v2-ubuntu-24.04-x86_64-linux-release-appimage-",
+    "apt-v2-ubuntu-24.04-aarch64-linux-release-appimage-",
   ];
   const newestOnlyPrefixes = [
     "gpui-release-target-arm64-v4-",
@@ -380,9 +395,24 @@ test("the Caches workflow drops Blacksmith-only mobile-core prefixes and keeps o
     "core-rs-macOS-",
     "core-rs-exports-v2-Linux-",
     "checks-turbo-", "checks-root-nm-", "checks-vault-nm-", "deploy-hexclave-nm-",
-    "gpui-ubo-v1-", "engine-linux-arm64-v3-", "engine-win-x64-v1-", "engine-win-arm64-v1-",
+    "gpui-ubo-v2-", "gpui-ubo-win-v2-", "engine-linux-arm64-v3-", "engine-win-x64-v1-", "engine-win-arm64-v1-", "series-base-",
     "gpui-smoke-zips-v1-", "sparkle-sdk-v1-", "ios-release-macos-v1-", "mobile-core-macos-v2-",
+    "mobile-core-gradle-v3-", "mobile-core-spm-checkouts-v1-", "mobile-core-ardia-ui-v1-",
+    "apt-v2-ubuntu-24.04-x86_64-linux-release-tar-", "apt-v2-ubuntu-24.04-x86_64-linux-release-deb-",
+    "apt-v2-ubuntu-24.04-x86_64-linux-release-rpm-",
+    "apt-v2-ubuntu-24.04-x86_64-linux-release-flatpak-",
+    "apt-v2-ubuntu-24.04-aarch64-linux-release-tar-", "apt-v2-ubuntu-24.04-aarch64-linux-release-deb-",
+    "apt-v2-ubuntu-24.04-aarch64-linux-release-rpm-",
+    "apt-v2-ubuntu-24.04-aarch64-linux-release-flatpak-",
+    "apt-v1-ubuntu-24.04-x86_64-linux-scripts-debs-ostree-", "apt-v1-ubuntu-24.04-x86_64-linux-scripts-debs-flatpak-",
+    "windows-cargo-crates-v1-", "update-helper-debs-v1-", "update-verify-Linux-",
+    "core-rs-rustup-v1-macOS-", "frame-symbols-", "node-cache-",
   ];
+  for (const drop of options.dropPrefixes) {
+    for (const keep of options.newestOnly) {
+      assert.ok(!keep.startsWith(drop), `--drop-prefix ${drop} would wipe --newest-only ${keep}`);
+    }
+  }
   for (const prefix of droppedPrefixes) {
     assert.ok(options.dropPrefixes.includes(prefix), `${prefix} is under --drop-prefix`);
   }
@@ -393,15 +423,290 @@ test("the Caches workflow drops Blacksmith-only mobile-core prefixes and keeps o
     const doomed = plan({ caches: [older, newer], openPulls: [], newestOnly: options.newestOnly, mainOnly: options.mainOnly, dropPrefixes: options.dropPrefixes });
     assert.deepEqual(doomed.map((item) => item.id), [1], `${prefix} prunes only the older cache`);
   }
+  const mainOnlyPrefixes = [
+    "linux-tools-v2-main-full-", "linux-tools-v2-arm64-main-full-",
+    "engine-linux-x64-v3-", "engine-linux-arm64-v3-", "engine-win-x64-v1-", "engine-win-arm64-v1-",
+    "linux-appimage-v1-", "apt-v2-ubuntu-24.04-", "windows-cargo-crates-v1-",
+    "update-helper-debs-v1-", "update-verify-Linux-", "core-rs-rustup-v1-macOS-", "node-cache-",
+  ];
+  for (const prefix of mainOnlyPrefixes) {
+    assert.ok(options.mainOnly.includes(prefix), `${prefix} is under --main-only`);
+    const prCache = cache(1, `${prefix}x`, "refs/pull/42/merge", "2026-12-11T00:00:00Z");
+    const mainCache = cache(2, `${prefix}x`, MAIN, "2026-12-10T00:00:00Z");
+    const doomed = plan({ caches: [prCache, mainCache], openPulls: [42], newestOnly: options.newestOnly, mainOnly: options.mainOnly, dropPrefixes: options.dropPrefixes });
+    assert.deepEqual(doomed.map((item) => item.id), [1], `${prefix} deletes open PR caches and keeps main`);
+  }
   const legacy = cache(1, "gradle-phone-test-dead", MAIN, "2026-12-19");
   assert.deepEqual(plan({ ...options, caches: [legacy], openPulls: [] }).map((item) => item.id), [1]);
   const isolatedPairs = [
     ["core-rs-v2-Linux-aaa", "core-rs-exports-v2-Linux-bbb"],
     ["linux-appimage-v1-x64-aaa", "linux-appimage-v1-arm64-bbb"],
+    ["mobile-core-spm-27A-aaa", "mobile-core-spm-checkouts-v1-27A-bbb"],
+    ["apt-v1-ubuntu-24.04-x86_64-linux-scripts-debs-ostree-3468", "apt-v1-ubuntu-24.04-x86_64-linux-scripts-debs-flatpak-3468"],
   ];
   for (const [first, second] of isolatedPairs) {
     const kept = [cache(1, first, MAIN, "2026-12-10T00:00:00Z"), cache(2, second, MAIN, "2026-12-11T00:00:00Z")];
     const doomed = plan({ caches: kept, openPulls: [], newestOnly: options.newestOnly, mainOnly: options.mainOnly, dropPrefixes: options.dropPrefixes });
     assert.deepEqual(doomed, [], `${first} and ${second} keep separate newest-only slots`);
   }
+});
+
+test("engine-overlay keeps separate newest-only slots per platform on the same PR while pruning older attempts of each platform", () => {
+  const options = cachesOptions();
+  const prRef = "refs/pull/42/merge";
+  const platforms = ["linux-x64", "linux-arm64", "win-x64"];
+  for (const platform of platforms) {
+    assert.ok(options.newestOnly.includes(`engine-overlay-*-${platform}-`), `${platform} has its own engine-overlay slot`);
+  }
+  assert.ok(!options.newestOnly.includes("engine-overlay-"), "a single catch-all engine-overlay- prefix would evict sibling platforms");
+  const caches = platforms.flatMap((platform, i) => [
+    cache(2 * i + 1, `engine-overlay-pr-42-${platform}-146.0-abc-100-1`, prRef, "2026-12-20T01:00:00Z"),
+    cache(2 * i + 2, `engine-overlay-pr-42-${platform}-146.0-abc-101-1`, prRef, "2026-12-20T02:00:00Z"),
+  ]);
+  const doomed = plan({ caches, openPulls: [42], newestOnly: options.newestOnly, mainOnly: options.mainOnly, dropPrefixes: options.dropPrefixes });
+  assert.deepEqual(doomed.map((item) => item.id).sort((a, b) => a - b), [1, 3, 5]);
+});
+
+function expressionRunnerLabels(value) {
+  const text = String(value).trim();
+  if (!text.startsWith("${{")) return [text];
+  const body = text.replace(/^\$\{\{/, "").replace(/\}\}$/, "");
+  if (/[()]/.test(body)) return [text];
+  const results = body.split("||").map((choice) => choice.split("&&").pop().trim());
+  return results.every((result) => /^'[^']+'$/.test(result)) ? results.map((result) => result.slice(1, -1)) : [text];
+}
+
+function jobRunnerLabels(job) {
+  const runsOn = job && job["runs-on"];
+  if (runsOn === undefined) return [];
+  if (Array.isArray(runsOn)) return runsOn.map(String);
+  if (typeof runsOn === "object") return [JSON.stringify(runsOn)];
+  if (String(runsOn).trim() === "${{ matrix.runner }}") {
+    const matrix = (job.strategy && job.strategy.matrix) || {};
+    const listed = Array.isArray(matrix.runner) ? matrix.runner : [];
+    const included = Array.isArray(matrix.include) ? matrix.include.map((entry) => entry && entry.runner).filter(Boolean) : [];
+    return [...listed, ...included].map(String);
+  }
+  return expressionRunnerLabels(runsOn);
+}
+
+function runnerContextOf(label) {
+  if (/^ubuntu-.*-arm$/i.test(label)) return { os: "Linux", arch: "ARM64" };
+  if (/^ubuntu-/i.test(label)) return { os: "Linux", arch: "X64" };
+  if (/^macos-/i.test(label)) return { os: "macOS", arch: "ARM64" };
+  if (/^windows-11-arm$/i.test(label)) return { os: "Windows", arch: "ARM64" };
+  if (/^windows-/i.test(label)) return { os: "Windows", arch: "X64" };
+  return { os: "Linux", arch: "X64" };
+}
+
+function matrixValuesOf(job, key) {
+  const matrix = (job && job.strategy && job.strategy.matrix) || {};
+  const values = [];
+  if (Array.isArray(matrix[key])) values.push(...matrix[key].map(String));
+  if (Array.isArray(matrix.include)) {
+    for (const entry of matrix.include) {
+      if (entry && Object.hasOwn(entry, key)) values.push(String(entry[key]));
+    }
+  }
+  return [...new Set(values)];
+}
+
+function expandKeyTemplate(template, ctx, depth = 0) {
+  if (depth > 8) return [template];
+  const match = /\$\{\{([\s\S]*?)\}\}/.exec(template);
+  if (!match) return [template.replace(/\$\([^)]*\)/g, "X").replace(/\$[A-Za-z_][A-Za-z0-9_]*/g, "X")];
+  const expr = match[1].trim();
+  const before = template.slice(0, match.index);
+  const after = template.slice(match.index + match[0].length);
+  let choices = null;
+  if (expr === "runner.os") choices = [ctx.os];
+  else if (expr === "runner.arch") choices = [ctx.arch];
+  else if (/^env\.([A-Za-z0-9_]+)$/.test(expr)) {
+    const name = expr.slice(4);
+    const raw = ctx.env && Object.hasOwn(ctx.env, name) ? String(ctx.env[name]) : "";
+    choices = raw.includes("${{") ? expandKeyTemplate(raw, ctx, depth + 1) : [raw];
+  } else if (/^matrix\.([A-Za-z0-9_]+)$/.test(expr)) {
+    const values = matrixValuesOf(ctx.job, expr.slice(7));
+    choices = values.length ? values : ["X"];
+  } else if (ctx.matrixValues && Object.hasOwn(ctx.matrixValues, expr)) {
+    choices = ctx.matrixValues[expr];
+  } else if (expr.includes("||")) {
+    const parts = expr.split("||").map((part) => part.split("&&").pop().trim());
+    const expanded = [];
+    for (const part of parts) {
+      if (/^'[^']*'$/.test(part)) expanded.push(part.slice(1, -1));
+      else if (/^matrix\.([A-Za-z0-9_]+)$/.test(part)) expanded.push(...matrixValuesOf(ctx.job, part.slice(7)));
+      else expanded.push("X");
+    }
+    choices = [...new Set(expanded)];
+  } else {
+    choices = ["X"];
+  }
+  const results = [];
+  for (const choice of choices) {
+    for (const item of expandKeyTemplate(`${before}${choice}${after}`, ctx, depth + 1)) results.push(item);
+  }
+  return [...new Set(results)];
+}
+
+function resolveSaveTemplates(step, steps, jobId) {
+  const raw = String((step.with && step.with.key) || "");
+  const outRef = /^\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}$/.exec(raw.trim());
+  if (!outRef) return [raw];
+  const [, stepId, output] = outRef;
+  const prev = steps.find((candidate) => candidate && candidate.id === stepId);
+  if (!prev) return [raw];
+  if (output === "cache-primary-key" && prev.with && prev.with.key) {
+    return resolveSaveTemplates({ with: { key: prev.with.key } }, steps, jobId);
+  }
+  if (typeof prev.uses === "string" && prev.uses.trim() === "./.github/actions/linux-setup" && output === "apt-cache-key") {
+    return [`apt-v1-ubuntu-24.04-x86_64-${jobId}-X`];
+  }
+  if (typeof prev.run === "string") {
+    const matches = [...prev.run.matchAll(new RegExp(`(?:^|["\\s])${output}=([^"\\n]+)`, "gm"))].map((m) => m[1]);
+    if (matches.length) return matches;
+  }
+  return [raw];
+}
+
+function uncoveredGithubCacheSaves(workflows, actions, coveredPrefixes, workflowMatrixValues = {}) {
+  const isCovered = (key) => coveredPrefixes.some((prefix) => matchesPrefix(key, prefix));
+  const problems = [];
+  for (const [name, doc] of Object.entries(workflows)) {
+    for (const [jobId, job] of Object.entries((doc && doc.jobs) || {})) {
+      const labels = jobRunnerLabels(job);
+      const githubLabels = labels.filter((label) => !label.startsWith("blacksmith-"));
+      if (!githubLabels.length) continue;
+      const steps = Array.isArray(job.steps) ? job.steps : [];
+      const mergedEnv = { ...(doc.env && typeof doc.env === "object" ? doc.env : {}), ...(job.env && typeof job.env === "object" ? job.env : {}) };
+      const matrixValues = workflowMatrixValues[name];
+      for (const step of steps) {
+        const uses = typeof (step && step.uses) === "string" ? step.uses.trim() : "";
+        if (/^actions\/setup-node@/i.test(uses) && step.with && step.with.cache) {
+          if (!isCovered("node-cache-X")) problems.push(`${name} :: ${jobId}: node-cache- is not covered by caches.yml`);
+          continue;
+        }
+        if (uses === "./.github/actions/rust-cache-save") {
+          const rustEnv = steps.find((candidate) => candidate && candidate.uses === "./.github/actions/rust-env");
+          const prefix = rustEnv && rustEnv.with && rustEnv.with.cache_prefix ? String(rustEnv.with.cache_prefix) : "";
+          if (prefix) {
+            for (const label of githubLabels) {
+              const ctx = { ...runnerContextOf(label), env: mergedEnv, job, matrixValues };
+              for (const key of expandKeyTemplate(`${prefix}-X`, ctx)) {
+                if (!isCovered(key)) problems.push(`${name} :: ${jobId} (${label}): ${key} is not covered by caches.yml`);
+              }
+            }
+          }
+          continue;
+        }
+        if (!/^actions\/cache(?:\/save)?@/i.test(uses)) continue;
+        const templates = resolveSaveTemplates(step, steps, jobId);
+        for (const label of githubLabels) {
+          const ctx = { ...runnerContextOf(label), env: { ...mergedEnv, ...(step.env && typeof step.env === "object" ? step.env : {}) }, job, matrixValues };
+          for (const template of templates) {
+            for (const key of expandKeyTemplate(template, ctx)) {
+              if (!isCovered(key)) problems.push(`${name} :: ${jobId} (${label}): ${key} is not covered by caches.yml`);
+            }
+          }
+        }
+      }
+    }
+  }
+  const actionRunners = {
+    "core-rs-xcframework": { os: "macOS", arch: "ARM64", extra: { "steps.xcode.outputs.cache_prefix": "core-rs-xcframework-v1" } },
+    "linux-update-verify": { os: "Linux", arch: "X64" },
+    "phonon-android": { os: "Linux", arch: "X64" },
+    "rust-env": { os: "Linux", arch: "X64", extra: { "steps.rustup-key.outputs.key": "rust-toolchain-v2-Linux-X64-host" } },
+    ubo: { os: "Linux", arch: "X64" },
+  };
+  for (const [dir, doc] of Object.entries(actions)) {
+    const steps = (doc && doc.runs && Array.isArray(doc.runs.steps)) ? doc.runs.steps : [];
+    for (const step of steps) {
+      const uses = typeof (step && step.uses) === "string" ? step.uses.trim() : "";
+      if (!/^actions\/cache(?:\/save)?@/i.test(uses)) continue;
+      if (dir === "rust-cache-save") continue;
+      const spec = actionRunners[dir] || { os: "Linux", arch: "X64" };
+      const ctx = { os: spec.os, arch: spec.arch, env: {}, job: null };
+      for (let template of resolveSaveTemplates(step, steps, dir)) {
+        for (const [token, value] of Object.entries(spec.extra || {})) {
+          template = template.replaceAll(`\${{ ${token} }}`, value);
+        }
+        for (const key of expandKeyTemplate(template, ctx)) {
+          if (!isCovered(key)) problems.push(`.github/actions/${dir}/action.yml: ${key} is not covered by caches.yml`);
+        }
+      }
+    }
+  }
+  return [...new Set(problems)];
+}
+
+test("every GitHub-hosted actions/cache save across workflows and actions is covered by caches.yml", () => {
+  const options = cachesOptions();
+  const covered = [...options.newestOnly, ...options.dropPrefixes];
+  const workflowDir = join(REPO, ".github/workflows");
+  const workflows = Object.fromEntries(
+    readdirSync(workflowDir)
+      .filter((name) => name.endsWith(".yml"))
+      .sort()
+      .map((name) => [name, YAML.parse(readFileSync(join(workflowDir, name), "utf8"))]),
+  );
+  const actionsDir = join(REPO, ".github/actions");
+  const actions = {};
+  for (const dir of readdirSync(actionsDir).sort()) {
+    const file = join(actionsDir, dir, "action.yml");
+    if (existsSync(file)) actions[dir] = YAML.parse(readFileSync(file, "utf8"));
+  }
+  const kaniRegistry = JSON.parse(readFileSync(join(REPO, "scripts/ci/kani-suites.json"), "utf8"));
+  const kaniTargetCaches = [...new Set(kaniRegistry.suites.map((suite) => suite.targetCache).filter(Boolean))];
+  assert.deepEqual(uncoveredGithubCacheSaves(workflows, actions, covered, { "kani.yml": { "matrix.job.target_cache": kaniTargetCaches } }), []);
+  const synthetic = {
+    "ci.yml": {
+      jobs: {
+        gh: { "runs-on": "ubuntu-24.04", steps: [{ uses: "actions/cache/save@abc", with: { key: "brand-new-prefix-v1-${{ hashFiles('x') }}" } }] },
+        bs: { "runs-on": "blacksmith-8vcpu-ubuntu-2404", steps: [{ uses: "actions/cache/save@abc", with: { key: "blacksmith-only-v1-${{ hashFiles('x') }}" } }] },
+      },
+    },
+  };
+  const flagged = uncoveredGithubCacheSaves(synthetic, {}, covered);
+  assert.equal(flagged.length, 1);
+  assert.match(flagged[0], /brand-new-prefix-v1-/);
+});
+
+test("linux-update-verify uses main-only actions/cache for post-build save and actions/cache/restore elsewhere", () => {
+  const doc = YAML.parse(read(".github/actions/linux-update-verify/action.yml"));
+  const steps = doc.runs.steps;
+  assert.ok(!steps.some((step) => /^actions\/cache\/save@/.test(step.uses || "")));
+  const mainCache = steps.find((step) => /^actions\/cache@/.test(step.uses || ""));
+  const nonMainRestore = steps.find((step) => /^actions\/cache\/restore@/.test(step.uses || ""));
+  assert.ok(mainCache && nonMainRestore);
+  assert.equal(mainCache.if, "github.event_name == 'push' && github.ref == 'refs/heads/main'");
+  assert.equal(nonMainRestore.if, "github.event_name != 'push' || github.ref != 'refs/heads/main'");
+  assert.deepEqual(mainCache.with, nonMainRestore.with);
+});
+
+test("main Linux apt, distro, AppImage, uBO, toolchain, nextest, and macOS Clippy caches outlast non-preferred release caches under budget eviction", () => {
+  const options = cachesOptions();
+  const protectedKeys = [
+    "apt-v3-ubuntu-24.04-x86_64-linux-verify-debs-3468",
+    "apt-v1-ubuntu-24.04-x86_64-linux-install-deb-2026-52",
+    "apt-v2-ubuntu-24.04-x86_64-linux-release-tar-3468",
+    "linux-distro-v1-deb-2026-52",
+    "linux-appimage-v1-x64-a600",
+    "gpui-ubo-v2-9ffb",
+    "gpui-ubo-win-v2-9ffb",
+    "rust-toolchain-v2-macOS-ARM64-host-1.100.0-1c81",
+    "nextest-v1-Linux-X64-0.9.114",
+    "gpui-macos-clippy-v2-rust-1.100.0-main-00fe-17F113-latest",
+  ];
+  const caches = [
+    ...protectedKeys.map((key, index) => ({
+      ...cache(index + 1, key, MAIN, "2026-12-20T00:00:00Z"),
+      size: 0.6 * GB,
+      lastAccessedAt: "2026-12-20T00:00:00Z",
+    })),
+    { ...cache(100, "linux-tools-v2-main-full-abc", MAIN, "2026-12-22T14:00:00Z"), size: 1.0 * GB, lastAccessedAt: "2026-12-22T14:00:00Z" },
+    { ...cache(101, "gpui-smoke-zips-v1-0.2.53-nightly.6", MAIN, "2026-12-22T14:05:00Z"), size: 1.0 * GB, lastAccessedAt: "2026-12-22T14:05:00Z" },
+  ];
+  const doomed = plan({ ...options, caches, openPulls: [] });
+  assert.deepEqual(doomed.map((item) => item.id).sort((a, b) => a - b), [100, 101]);
 });

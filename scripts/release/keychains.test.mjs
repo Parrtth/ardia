@@ -4,9 +4,13 @@ import { mkdtempSync, writeFileSync, readFileSync, chmodSync, mkdirSync, existsS
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import nodeTest from "node:test";
+import { closedPath, refusedHere } from "../lib/closed-path.mjs";
 
 const lib = join(dirname(fileURLToPath(import.meta.url)), "keychains.sh");
+const skip = refusedHere("it runs the functions that change the keychain settings, with a stand-in for security");
+const test = (name, run) => nodeTest(name, { skip }, run);
+const HARMLESS = ["awk", "bash", "cat", "dirname", "grep", "head", "openssl", "python3", "rm", "sed", "tail"];
 
 function fakeSecurity(state) {
   const bin = join(state, "bin");
@@ -37,9 +41,9 @@ else:
 }
 
 const run = (state, bin, body) =>
-  spawnSync("bash", ["-c", `set -euo pipefail; . ${JSON.stringify(lib)}; ${body}`], {
+  spawnSync("/bin/bash", ["-c", `set -euo pipefail; . ${JSON.stringify(lib)}; ${body}`], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    env: { ...process.env, PATH: closedPath(bin, HARMLESS) },
   });
 
 test("the search list is saved with spaces intact, narrowed to the test keychain, then restored exactly", () => {
@@ -73,6 +77,14 @@ test("a restore that doesn't take is an error, not a quiet pass", () => {
   const result = run(state, stuck, `restore_keychains ${JSON.stringify(saved)}`);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /wasn't restored/);
+});
+
+test("without a stand-in for security, nothing answers in its place", () => {
+  const state = mkdtempSync(join(tmpdir(), "keychains-"));
+  const result = run(state, join(state, "bin"), "command -v security codesign defaults open || echo closed; searched_keychains");
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, "closed\n");
+  assert.match(result.stderr, /security: command not found/);
 });
 
 test("no saved file means nothing to restore", () => {
@@ -147,9 +159,9 @@ test("an identity is the team's by its certificate's OU, not the name in its par
   const developerId = certificate(state, "devid", "/UID=U5L5T3NGVV/CN=Developer ID Application: mantra patel (U5L5T3NGVV)/OU=U5L5T3NGVV/O=mantra patel/C=US");
   const pick = (identities, kind) => {
     const bin = identityKeychain(state, identities);
-    return spawnSync("bash", ["-c", `set -euo pipefail; . ${JSON.stringify(lib)}; team_identity /tmp/test.keychain-db ${JSON.stringify(kind)} U5L5T3NGVV`], {
+    return spawnSync("/bin/bash", ["-c", `set -euo pipefail; . ${JSON.stringify(lib)}; team_identity /tmp/test.keychain-db ${JSON.stringify(kind)} U5L5T3NGVV`], {
       encoding: "utf8",
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      env: { ...process.env, PATH: closedPath(bin, HARMLESS) },
     });
   };
   const found = pick([elsewhere, development], "Apple Development");
@@ -171,11 +183,13 @@ test("signing cleanup deletes the temporary keychain, key files and exported pat
   const keychain = join(secrets, "release.keychain-db");
   writeFileSync(keychain, "");
   writeFileSync(join(secrets, "sparkle-key"), "");
-  writeFileSync(join(state, "security"), `#!/bin/sh
+  const bin = join(state, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "security"), `#!/bin/sh
 echo "$@" >> "$RUNNER_TEMP/calls"
 `, { mode: 0o755 });
-  const env = { ...process.env, RUNNER_TEMP: state, GITHUB_ENV: join(state, "env"), PATH: `${state}:${process.env.PATH}` };
-  const result = spawnSync("bash", [join(dirname(lib), "../../.github/release/signing.sh"), "cleanup"], { env, encoding: "utf8" });
+  const env = { ...process.env, RUNNER_TEMP: state, GITHUB_ENV: join(state, "env"), PATH: closedPath(bin, HARMLESS) };
+  const result = spawnSync("/bin/bash", [join(dirname(lib), "../../.github/release/signing.sh"), "cleanup"], { env, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(existsSync(secrets), false);
   assert.equal(readFileSync(join(state, "calls"), "utf8"), `delete-keychain ${keychain}\nfind-identity -v -p codesigning\n`);

@@ -158,6 +158,7 @@ impl AppCoordinator {
     }
 
     pub(crate) fn effect(&self, effect: ShellEffect) {
+        self.show_held_windows_to_focus(&effect);
         self.effects.lock().push(effect);
         self.wake();
     }
@@ -192,6 +193,16 @@ impl AppCoordinator {
     }
 
     pub(crate) fn note_store_update(&self, update: &Update) {
+        if update
+            .changes
+            .topics
+            .intersects(Topics::WINDOWS | Topics::CHROME)
+        {
+            self.bridge
+                .lock()
+                .pin_handoffs
+                .note_selections(update.revision, &update.state);
+        }
         for &id in &update.changes.closed_cast_dialogs {
             if self.side.is_owner() {
                 self.close_cast_dialog(id);
@@ -281,6 +292,27 @@ impl AppCoordinator {
         self.launch_tail
             .lock()
             .push(crate::counted::Counted::new(Box::new(job)));
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn once_a_window_is_visible(
+        &self,
+        job: impl FnOnce(&AppCoordinator) + Send + 'static,
+    ) {
+        let mut waiting = self.until_window_visible.lock();
+        if let Some(waiting) = waiting.as_mut() {
+            waiting.push(crate::counted::Counted::new(Box::new(job)));
+            return;
+        }
+        drop(waiting);
+        job(self);
+    }
+
+    pub(crate) fn window_became_visible(&self) {
+        let waiting = self.until_window_visible.lock().take();
+        for job in waiting.into_iter().flatten() {
+            job.run(|job| job(self));
+        }
     }
 
     fn run_launch_tail(&self) {

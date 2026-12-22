@@ -832,6 +832,12 @@ impl EntityAccessLog {
         self.update_generation
     }
 
+    pub(crate) fn changed_by(&self, entity: EntityId, generation: u64) -> bool {
+        self.changed_at
+            .get(&entity)
+            .is_some_and(|at| *at <= generation)
+    }
+
     /// How many accesses the log holds.
     fn len(&self) -> usize {
         self.access_log.borrow().len()
@@ -1447,6 +1453,14 @@ fn unique_states(states: &[(StateVersion, u64)]) -> Rc<[(StateVersion, u64)]> {
 }
 
 impl RenderDependencies {
+    #[cfg(test)]
+    pub(crate) fn state_read_count(&self, version: &StateVersion) -> usize {
+        self.states
+            .iter()
+            .filter(|(read, _)| read.id() == version.id())
+            .count()
+    }
+
     /// The same dependencies, but for the entities, which are `entities`.
     pub(crate) fn with_entities(&self, entities: Rc<[EntityId]>) -> Self {
         Self {

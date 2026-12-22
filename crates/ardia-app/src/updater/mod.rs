@@ -6,6 +6,8 @@ use ardia_ui::host::{PendingUpdate, UpdateChannel, UpdateCommand, UpdaterState};
 use crate::update_cadence::{self, Cadence};
 
 mod channel;
+#[path = "desktop/lifecycle.rs"]
+pub mod lifecycle;
 mod menu_check;
 mod pending;
 mod schedule;
@@ -23,13 +25,6 @@ use staging::{FEED, read_feed_for};
 pub use crate::updater_progress::{
     SWITCH_RETRY_EVERY, SWITCH_RETRY_LIMIT, SwitchCheck, SwitchEvent, SwitchRetry, SwitchStep,
 };
-
-#[cfg_attr(target_os = "macos", path = "macos.rs")]
-#[cfg_attr(any(target_os = "linux", windows), path = "desktop/mod.rs")]
-pub(crate) mod platform;
-
-#[cfg(all(test, not(any(target_os = "linux", windows))))]
-mod desktop;
 
 pub use platform::STARTS_ON_LAUNCH;
 pub(crate) use platform::prepare_install;
@@ -111,6 +106,10 @@ pub fn build_configured() -> bool {
 
 pub fn build_configured_peek() -> bool {
     configured_from(platform::info_string_peek)
+}
+
+pub fn running_build() -> Option<String> {
+    platform::info_string_peek("CFBundleVersion")
 }
 
 fn configured_from(info: impl Fn(&str) -> Option<String>) -> bool {
@@ -197,6 +196,7 @@ pub(crate) fn start_for(coordinator: &std::sync::Arc<crate::coordinator::AppCoor
     });
     let scratch = coordinator.config.scratch;
     let background = coordinator.config.background;
+    note_test_copy(scratch);
     coordinator.after_first_windows(move |coordinator| {
         platform::after_launch(coordinator);
         apply_test_pending_update(scratch);
@@ -270,12 +270,12 @@ pub fn held_update_dropped() {
     platform::held_update_dropped();
 }
 
-pub fn remember_install_failure(build: u64) {
-    platform::remember_install_failure(build);
+pub fn note_update_at_quit(build: u64) {
+    platform::note_update_at_quit(build);
 }
 
-pub fn flush_settings(wait_at_most: Duration) {
-    platform::flush_settings(wait_at_most);
+pub fn flush_settings(wait_at_most: Duration) -> bool {
+    platform::flush_settings(wait_at_most)
 }
 
 pub fn current_channel() -> UpdateChannel {
@@ -337,7 +337,7 @@ impl Updater {
     pub(crate) fn feed_override() -> Option<String> {
         std::env::var("ARDIA_UPDATE_FEED")
             .ok()
-            .filter(|feed| !feed.is_empty())
+            .and_then(|feed| accepted_test_feed(&feed, runs_as_test_copy()))
     }
 
     fn configured_by_bundle(&self) -> bool {
@@ -360,9 +360,11 @@ impl Updater {
     }
 
     fn remember_channel(&self) {
-        if platform::default_string(CHANNEL_DEFAULTS_KEY).is_none() {
-            platform::set_default_string(CHANNEL_DEFAULTS_KEY, channel_name(Self::build_channel()));
-        }
+        remember_build_channel(
+            Self::build_channel(),
+            platform::default_string,
+            platform::set_default_string,
+        );
     }
 
     fn can_offer_restart(&self) -> bool {

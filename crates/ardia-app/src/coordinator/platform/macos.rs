@@ -3,10 +3,14 @@ use ardia_state::WindowId;
 use ardia_ui::UtilityWindowKind;
 use parking_lot::Mutex;
 
-use super::{AppCoordinator, EngineSide};
-pub(super) use crate::main_thread::mac::app_active;
-pub(super) use crate::meadow::mac::cover_screen;
-pub(super) use crate::recorder::start as report_record;
+use crate::coordinator::{AppCoordinator, EngineSide};
+pub(crate) use crate::main_thread::mac::app_active;
+pub(crate) use crate::meadow::mac::cover_screen;
+pub(crate) use crate::recorder::start as report_record;
+pub(crate) use window_sight::of as window_sight;
+
+#[path = "../../window_sight/macos.rs"]
+mod window_sight;
 
 impl Drop for EngineSide {
     fn drop(&mut self) {
@@ -17,11 +21,11 @@ impl Drop for EngineSide {
 }
 
 #[derive(Default)]
-pub(super) struct State {
+pub(crate) struct State {
     settings_window: Mutex<Option<(gpui::WindowId, isize)>>,
 }
 
-pub(super) fn press_uptime_seconds() -> Option<f64> {
+pub(crate) fn press_uptime_seconds() -> Option<f64> {
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -126,19 +130,24 @@ impl AppCoordinator {
 
     pub fn platform_window(&self) -> Option<WindowId> {
         if self.config.hosts_native_windows {
-            return self.app_main_window();
+            return self.app_key_window();
         }
         self.platform_focus_window()
     }
 
-    fn app_main_window(&self) -> Option<WindowId> {
-        let engine_window = self.hosted_engine_window(crate::hosted_input::main_window()?)?;
-        self.bridge.lock().windows.by_right(&engine_window).cloned()
+    fn app_key_window(&self) -> Option<WindowId> {
+        crate::hosted_input::key_and_main_windows()
+            .into_iter()
+            .flatten()
+            .find_map(|native| {
+                let engine_window = self.hosted_engine_window(native)?;
+                self.engine_windows.get(&engine_window)
+            })
     }
 
     pub(crate) fn window_of_native(&self, native: usize) -> Option<WindowId> {
         let id = self.hosted_engine_window(native)?;
-        self.bridge.try_lock()?.windows.by_right(&id).cloned()
+        self.engine_windows.get(&id)
     }
 
     fn hosted_engine_window(&self, native: usize) -> Option<EngineWindowId> {
@@ -149,11 +158,11 @@ impl AppCoordinator {
             .map(|(engine_window, _)| *engine_window)
     }
 
-    pub(super) fn load_app_icon(&self) {}
+    pub(crate) fn load_app_icon(&self) {}
 
-    pub(super) fn apply_app_icon(&self) {}
+    pub(crate) fn apply_app_icon(&self) {}
 
-    pub(super) fn open_meadow_view(
+    pub(crate) fn open_meadow_view(
         &self,
         night: bool,
         creeper: bool,
@@ -166,7 +175,7 @@ impl AppCoordinator {
     }
 }
 
-pub(super) fn forget_replaced_host(
+pub(crate) fn forget_replaced_host(
     new_ptr: *mut std::ffi::c_void,
     replaced: Option<(NativeWindow, NativeView)>,
 ) {
@@ -177,7 +186,7 @@ pub(super) fn forget_replaced_host(
     }
 }
 
-pub(super) fn report_player(path: Option<&str>) -> Option<ardia_engine::NativeViewHandle> {
+pub(crate) fn report_player(path: Option<&str>) -> Option<ardia_engine::NativeViewHandle> {
     match path {
         Some(path) => crate::recorder::open_player(path),
         None => {
@@ -187,49 +196,58 @@ pub(super) fn report_player(path: Option<&str>) -> Option<ardia_engine::NativeVi
     }
 }
 
-pub(super) fn pip_window_is_key() -> bool {
+pub(crate) fn pip_window_is_key() -> bool {
     unsafe extern "C" {
         fn ardia_pip_window_is_key() -> bool;
     }
     unsafe { ardia_pip_window_is_key() }
 }
 
-pub(super) fn set_meadow_alpha(alpha: f64) {
+pub(crate) fn set_meadow_alpha(alpha: f64) {
     if let Some(shown) = crate::meadow::shown().lock().as_ref() {
         shown.0.set_alpha(alpha);
     }
 }
 
-pub(super) fn close_meadow() {
+pub(crate) fn close_meadow() {
     crate::meadow::shown().lock().take();
 }
 
-pub(super) fn onboarding_system() -> ardia_ui::OnboardingSystem {
+pub(crate) fn onboarding_system() -> ardia_ui::OnboardingSystem {
     crate::system_setup::probe(&crate::system_setup::PlatformSystem)
 }
 
-pub(super) fn apply_onboarding_system(
+pub(crate) fn apply_onboarding_system(
     choice: ardia_ui::OnboardingSystemChoice,
     allowed: bool,
     dir: Option<std::path::PathBuf>,
 ) {
-    let calls = crate::system_setup::PlatformSystem;
-    let before = crate::system_setup::probe(&calls);
-    let applied = crate::system_setup::apply(&calls, choice, before, allowed);
-    if applied.became_default
-        && choice.trial
-        && let Some(dir) = dir
-    {
-        crate::onboarding_doc::record_trial(&dir, ardia_state::store::now_ms());
+    let started = crate::counted::thread_under(
+        "ardia-default-browser",
+        crate::counted::token(),
+        move || {
+            let calls = crate::system_setup::PlatformSystem;
+            let before = crate::system_setup::probe(&calls);
+            let applied = crate::system_setup::apply(&calls, choice, before, allowed);
+            if applied.became_default
+                && choice.trial
+                && let Some(dir) = dir
+            {
+                crate::onboarding_doc::record_trial(&dir, ardia_state::store::now_ms());
+            }
+        },
+    );
+    if let Err(problem) = started {
+        log::warn!("[system] the default-browser choice wasn't applied: {problem}");
     }
 }
 
-pub(super) fn safari_access() -> bool {
+pub(crate) fn safari_access() -> bool {
     std::env::var_os("HOME")
         .is_some_and(|home| crate::import_readers::safari_has_access(std::path::Path::new(&home)))
 }
 
-pub(super) fn can_exit_page_full_screen(app: &AppCoordinator, window: &gpui::Window) -> bool {
+pub(crate) fn can_exit_page_full_screen(app: &AppCoordinator, window: &gpui::Window) -> bool {
     if ardia_ui::window::keeps_key_look() {
         return true;
     }
@@ -237,11 +255,11 @@ pub(super) fn can_exit_page_full_screen(app: &AppCoordinator, window: &gpui::Win
     window.is_visible() && crate::full_screen_menu_bar::on_active_space(window)
 }
 
-pub(super) fn will_exit_page_full_screen(app: &AppCoordinator) {
+pub(crate) fn will_exit_page_full_screen(app: &AppCoordinator) {
     app.hold_auto_pip_for_window_exit();
 }
 
-pub(super) fn settings_pane_shown(pane: Option<&'static str>) {
+pub(crate) fn settings_pane_shown(pane: Option<&'static str>) {
     if pane == Some("general") {
         crate::updater::prepare_install();
     }

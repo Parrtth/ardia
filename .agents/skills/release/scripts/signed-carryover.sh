@@ -7,7 +7,8 @@ usage="usage: signed-carryover.sh <React Native app> <GPUI app>
   own home, their data under the test bundle id's folders, with a throwaway keychain as the only and default one.
   A fake home would hide it: the Security framework reads the keychain list from the home. The React Native app
   creates the Ardia Safe Storage item and stores a cookie encrypted with it; the GPUI app must decrypt that cookie,
-  which the local server sees in its next request. Both check an empty local feed, so neither updates itself.
+  which the local server sees in its next request. Both get an empty local feed, so neither updates itself, and the
+  GPUI app must have asked it before it quits.
   CI only (SMOKE_REAL_IDENTITY=1 on GitHub Actions): it changes the user's keychains and writes in their home for the run."
 react_native="${1:?$usage}"
 gpui="${2:?$usage}"
@@ -96,7 +97,8 @@ class LocalServer(http.server.ThreadingHTTPServer):
 log = open(sys.argv[1], "a", buffering=1)
 class Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/appcast.xml":
+        if self.path.split("?")[0].endswith("/appcast.xml"):
+            log.write(f"{self.path} asked\n")
             self.send_response(200)
             self.send_header("Content-Type", "application/rss+xml")
             self.end_headers()
@@ -120,10 +122,10 @@ server=$!
 for _ in $(seq 1 50); do [ -s "$work/server.port" ] && break; sleep 0.1; done
 port="$(head -1 "$work/server.port")"
 [ -n "$port" ] || { [ -s "$work/server.err" ] && cat "$work/server.err" >&2; echo "error: the local server didn't start" >&2; exit 1; }
-feed="http://127.0.0.1:$port/appcast.xml"
+feeds="http://127.0.0.1:$port"
 
 started=$(date +%s)
-first="$(open_until_seen "$work/react-native/Ardia.app" "" "http://127.0.0.1:$port/set" /set "$work/www/requests.log" "$work/react-native.log" "$work/quit" ARDIA_INSTANCE="updateFeed=$feed")"
+first="$(open_until_seen "$work/react-native/Ardia.app" "" "http://127.0.0.1:$port/set" /set "$work/www/requests.log" "$work/react-native.log" "$work/quit" ARDIA_INSTANCE="updateFeed=$feeds/react-native/appcast.xml")"
 check "the React Native app, signed, loaded the page that sets the cookie" "$([ -n "$first" ] && echo 1 || echo 0)" "$first"
 [ -n "$first" ] || explain_launch "$work/react-native.log" "$started" Ardia
 security find-generic-password -s "Ardia Safe Storage" -a "Ardia" "$keychain" >/dev/null 2>&1 && ok=1 || ok=0
@@ -131,10 +133,12 @@ check "it created the Ardia Safe Storage item in the default keychain" $ok
 cookies="$(sqlite3 -readonly "file:$data/Chromium/Default/Cookies?immutable=1" "select hex(substr(encrypted_value,1,3)) from cookies where name = 'signed_carry'" 2>/dev/null || true)"
 check "the cookie is stored encrypted with the Safe Storage key (v10)" "$([ "$cookies" = 763130 ] && echo 1 || echo 0)" "${cookies:-no row}"
 started=$(date +%s)
-second="$(open_until_seen "$work/gpui/Ardia.app" "" "http://127.0.0.1:$port/check" /check "$work/www/requests.log" "$work/gpui.log" "$work/quit" ARDIA_UPDATE_FEED="$feed")"
+second="$(OPEN_UNTIL_ALSO_ASKED=/gpui/appcast.xml open_until_seen "$work/gpui/Ardia.app" "" "http://127.0.0.1:$port/check" /check "$work/www/requests.log" "$work/gpui.log" "$work/quit" ARDIA_UPDATE_FEED="$feeds/gpui/appcast.xml")"
 [[ "$second" == *"signed_carry=yes"* ]] && ok=1 || ok=0
 check "the GPUI app, signed like it, decrypted the cookie with the same keychain item and sent it" $ok "${second:-no request}"
 [ "$ok" = 1 ] || explain_launch "$work/gpui.log" "$started" Ardia
 [ -f "$data/gpui-adopted.json" ] && ok=1 || ok=0
 check "the GPUI app kept its backup of the React Native documents first" $ok
+grep -q "^/gpui/appcast.xml " "$work/www/requests.log" && ok=1 || ok=0
+check "the GPUI app asked the local feed for updates, not the real one" $ok
 exit $status

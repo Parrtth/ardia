@@ -1,52 +1,97 @@
 import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
-import { availableParallelism } from "node:os";
-import { posix } from "node:path";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
+import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scansPath as pipefailLintScans } from "../lint-pipefail-readers.mjs";
 
+const SKIP_REPORTER = new URL("./skip-reporter.mjs", import.meta.url).href;
+const NEEDS_A_MAC = /\b(?:macos|mac|appkit|mach-o|plutil|plistbuddy|lipo|codesign|bsd stat)\b|\/applications\b/i;
+const RUN_BY_ANOTHER_WORKFLOW = [
+  /^needs [\w, -]+ \(the Linux workflow installs them\)$/,
+  /^runs only as root$/,
+  /^root never hands over$/,
+  /^requires cargo, rustc, git, tar, zstd and python3$/,
+  /^needs the history back to [0-9a-f]+ \(fetch-depth: 0\)$/,
+  /^needs clang with its profile runtime and llvm-profdata$/,
+  /^needs Clang and llvm-profdata$/,
+  /^needs lsof and (?:flock|lockf|a user who can be refused)$/,
+  /^needs origin\/main$/,
+];
+const RUN_BY_NO_JOB_YET = [
+  /^no v\* tags in this clone$/,
+  /^needs cargo and this workspace's dependencies already fetched$/,
+  /^pnpm isn't installed$/,
+  /^needs lld-link$/,
+];
 const FULL_RUN_SHARDS = [1, 2, 3, 4];
 const SMALL_SUBSET_FILE_LIMIT = 20;
-const HEAVY_WEIGHT_THRESHOLD = 160;
+const HEAVY_WEIGHT_THRESHOLD = 150;
 const SHARD_ONE_BASE_PENALTY = 12;
 const SHARD_ONE_DOCS_PENALTY = 36;
 const SHARD_ONE_PIN_PENALTY = 28;
 
 const HEAVY_SECONDS = {
-  "scripts/agent/run.test.mjs": 59,
-  "scripts/linux/smoke-gpui-wayland.test.mjs": 45,
-  "scripts/linux/smoke-gpui-wayland-input.test.mjs": 43,
-  "scripts/agent/guard-git.test.mjs": 37,
-  "scripts/symbolicate-crash.test.mjs": 37,
-  "scripts/agent/guard-git-stack.test.mjs": 29,
-  "scripts/linux/smoke-gpui.test.mjs": 29,
-  "scripts/agent/guard-git-stack-rebase.test.mjs": 28,
-  "scripts/agent/guard-git-ci.test.mjs": 27,
-  "scripts/release/appcast.test.mjs": 27,
-  "scripts/agent/guard-git-checks.test.mjs": 27,
-  "scripts/ci/workflow-paths.test.mjs": 25,
-  "scripts/agent/locked.test.mjs": 16,
-  "packages/ardiacore/tests/ubo-hiding-cleanup.test.mjs": 14,
-  "engine/engine-key.test.mjs": 13,
-  "scripts/gpui-checks.test.mjs": 13,
-  "scripts/agent/deadline.test.mjs": 12,
+  "scripts/agent/run.test.mjs": 76,
+  "scripts/linux/crash-report-test.test.mjs": 73,
+  "scripts/ci/workflow-paths.test.mjs": 51,
+  "scripts/linux/smoke-gpui-wayland.test.mjs": 47,
+  "scripts/linux/smoke-gpui.test.mjs": 40,
+  "scripts/agent/film-flow-windows.test.mjs": 33,
+  "scripts/linux/smoke-gpui-wayland-input.test.mjs": 32,
+  "scripts/agent/locked.test.mjs": 29,
+  "scripts/symbolicate-crash.test.mjs": 27,
+  "scripts/release/publish.test.mjs": 22,
+  "scripts/gpui-checks.test.mjs": 21,
+  "scripts/ci/workflow-embeds.test.mjs": 21,
+  "scripts/find-replace-page.test.mjs": 20,
+  "scripts/release/appcast.test.mjs": 16,
+  "scripts/release/official-plugins.test.mjs": 16,
+  "scripts/release/preflight.test.mjs": 16,
+  "scripts/gpui-invariants.test.mjs": 15,
+  "scripts/page-media-scripts.test.mjs": 14,
+  "scripts/linux/smoke-gpui-record.test.mjs": 13,
+  "scripts/release/smoke-harness.test.mjs": 12,
+  "scripts/linux/drm-check.test.mjs": 12,
   "scripts/ci/linux-fixture-scope.test.mjs": 12,
-  "scripts/linux/smoke-gpui-record.test.mjs": 11,
+  "packages/ardiacore/tests/ubo-hiding-cleanup.test.mjs": 12,
+  "apps/browser/src/boundaries.test.mjs": 12,
+  "scripts/agent/warm-main.test.mjs": 12,
+  "engine/engine-key.test.mjs": 11,
+  "scripts/agent/deadline.test.mjs": 11,
   "scripts/benchmarks/desktop/processes.test.mjs": 10,
-  "scripts/linux/drm-check.test.mjs": 10,
-  "scripts/release/smoke-harness.test.mjs": 9,
-  "scripts/agent/guard-git-main.test.mjs": 9,
-  "apps/browser/src/boundaries.test.mjs": 8,
+  "scripts/release/nightly.test.mjs": 10,
+  "scripts/agent/guard-git.test.mjs": 9,
+  "packages/ardiacore/tests/ubo-dom-watcher.test.mjs": 9,
+  "scripts/agent/film-android.test.mjs": 9,
+  "scripts/release/windows-feeds.test.mjs": 9,
+  "packages/ardiacore/tests/engine-match.test.mjs": 8,
   "scripts/build-gpui-macos-engine-fallback.test.mjs": 8,
-  "packages/ardiacore/tests/ubo-ad-shield.test.mjs": 8,
-  "packages/ardiacore/tests/mac-crash-guards-wiring.test.mjs": 8,
-  "scripts/verify-packaged-features.test.mjs": 7,
-  "scripts/release/artifact-entry-fetch.test.mjs": 7,
+  "scripts/lib/worktree-deps.test.mjs": 8,
+  "scripts/agent/ci-status-runs.test.mjs": 8,
+  "packages/ardiacore/tests/mac-crash-guards-wiring.test.mjs": 7,
+  "scripts/release/site-version.test.mjs": 7,
   "scripts/linux/release-assets.test.mjs": 7,
-  "scripts/lib/worktree-deps.test.mjs": 6,
-  "scripts/release/publish.test.mjs": 6,
-  "packages/ardiacore/tests/engine-match.test.mjs": 6,
-  "scripts/release/official-plugins.test.mjs": 6,
+  "scripts/agent/disk-guard.test.mjs": 7,
+  "scripts/release/artifact-entry-fetch.test.mjs": 7,
+  "scripts/lib/cargo-path.test.mjs": 7,
+  "scripts/verify-packaged-features.test.mjs": 6,
+  "scripts/agent/ci-status.test.mjs": 6,
+  "scripts/ci/select-root-tests.test.mjs": 6,
+  "scripts/lint-render-reach.test.mjs": 5,
+  "scripts/agent/pick-host.test.mjs": 5,
+  "scripts/agent/guard-kill.test.mjs": 5,
+  "scripts/gpui-checks-touched.test.mjs": 5,
+  "scripts/linux/ardia-update.test.mjs": 5,
+  "scripts/release/update-tap.test.mjs": 5,
+  "scripts/engine/upstream-pins.test.mjs": 5,
+  "scripts/test-lab/test-lab.test.mjs": 4,
+  "packages/ardiacore/tests/ubo-ad-shield.test.mjs": 4,
+  "packages/ardiacore/tests/ubo-my-filters.test.mjs": 4,
+  "packages/ardiacore/tests/fullscreen-own-capture-wiring.test.mjs": 4,
+  "scripts/benchmarks/desktop/bench-sweep.test.mjs": 4,
+  "scripts/agent/land.test.mjs": 4,
 };
 
 const FULL_RUN_FILES = new Set([
@@ -60,7 +105,18 @@ const FULL_RUN_FILES = new Set([
 const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]sx?$|(?:-test\.mjs|Tests\.swift|Test\.kt)$|(?:^|\/)test_[^/]+\.py$/;
 const GPUI_CORE_PATTERN = /^(?:crates|third_party\/gpui)\//;
 const GPUI_MANIFEST_FILES = new Set(["Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml", "version.env"]);
+const WORKFLOW_PATHS_CRATE_TRIGGER = /(?:^|\/)Cargo\.toml$|\/(?:icons|resources)\/|\.icns$/;
+const CARGO_PATH_CONSUMERS = new Set([
+  "scripts/agent/locked",
+  "scripts/agent/warm-main",
+  "scripts/agent/warm-main-lib.mjs",
+  "scripts/linux/build-gpui.sh",
+  "scripts/linux/release.sh",
+  "scripts/linux/update-verify.sh",
+]);
 const GPUI_INVARIANTS_SCAN_PATTERN = /^(?:(?:crates|engine|packages|apps|scripts|third_party\/gpui)\/.*\.(?:rs|mm|m|h|hh|c|cc|cpp|swift|kt|java|toml|json|ya?ml|js|cjs|mjs|ts|tsx|py|sh)|.*\.(?:rs|mm?|swift))$/s;
+const ENTRY_GUARDS_SCAN_PATTERN = /\.(?:[cm]?js|m?ts)$/;
+const PRIVACY_SCAN_PATTERN = /^(?:crates|engine|packages|scripts\/windows\/engine)\/|^spec\/privacy\.md$|^apps\/browser\/official-plugins\.json$/;
 const OFFICIAL_PLUGINS_LINUX_IMPORTS = new Set(["scripts/linux/runtime_files.py", "scripts/linux/elf_fixture.py"]);
 const UBO_SOURCE_PATTERN = /^crates\/(?:ardia-app\/resources\/ubo\.sh|ardia-app\/src\/content_blocker\/|ardia-ui\/src\/settings\/data\.rs)/;
 const MOBILE_OR_CLI_PATTERN = /^apps\/(?:phone|android|iphone|cli)\//;
@@ -99,7 +155,10 @@ export function selectGlobs({ eventName, fullCi, allGlobs, changedFiles }) {
     if (FULL_RUN_FILES.has(file) || file.startsWith("scripts/lib/") || file.startsWith("scripts/ci/")) {
       return { full: true, globs: allGlobs };
     }
+    if (pipefailLintScans(file)) selected.add("scripts/lint-pipefail-readers.test.mjs");
     if (GPUI_INVARIANTS_SCAN_PATTERN.test(file)) selected.add("scripts/gpui-invariants.test.mjs");
+    if (PRIVACY_SCAN_PATTERN.test(file)) selected.add("scripts/privacy-endpoints.test.mjs");
+    if (ENTRY_GUARDS_SCAN_PATTERN.test(file)) selected.add("scripts/lib/entry-guards.test.mjs");
     if (TEST_FILE_PATTERN.test(file)) {
       selected.add("scripts/ci/parity-tests.test.mjs");
       selected.add("scripts/ci/promises.test.mjs");
@@ -108,7 +167,10 @@ export function selectGlobs({ eventName, fullCi, allGlobs, changedFiles }) {
       selected.add("scripts/gpui-invariants.test.mjs");
       selected.add("scripts/gpui-ux-invariants.test.mjs");
       selected.add("scripts/gpui-checks.test.mjs");
-      selected.add("scripts/ci/workflow-paths.test.mjs");
+      selected.add("scripts/ci/workflow-embeds.test.mjs");
+      if (GPUI_MANIFEST_FILES.has(file) || WORKFLOW_PATHS_CRATE_TRIGGER.test(file)) {
+        selected.add("scripts/ci/workflow-paths.test.mjs");
+      }
       selected.add("scripts/ci/parity-tests.test.mjs");
       selected.add("scripts/ci/promises.test.mjs");
       selected.add("scripts/engine/op-coverage.test.mjs");
@@ -172,12 +234,14 @@ export function selectGlobs({ eventName, fullCi, allGlobs, changedFiles }) {
       selected.add("engine/engine-key.test.mjs");
     } else if (file.startsWith("scripts/agent/")) {
       selected.add("scripts/agent/*.test.mjs");
+      if (CARGO_PATH_CONSUMERS.has(file)) selected.add("scripts/ci/workflow-paths.test.mjs");
     } else if (file.startsWith("scripts/benchmarks/")) {
       selected.add("scripts/benchmarks/**/*.test.mjs");
     } else if (file.startsWith("scripts/linux/")) {
       selected.add("scripts/linux/*.test.mjs");
       selected.add("scripts/gpui-invariants.test.mjs");
       if (OFFICIAL_PLUGINS_LINUX_IMPORTS.has(file)) selected.add("scripts/release/official-plugins.test.mjs");
+      if (CARGO_PATH_CONSUMERS.has(file)) selected.add("scripts/ci/workflow-paths.test.mjs");
     } else if (file.startsWith("scripts/release/")) {
       selected.add("scripts/release/*.test.mjs");
       selected.add("scripts/release-notes-paths.test.mjs");
@@ -328,7 +392,8 @@ export function partitionFiles(files, totalShards, penalty = 0) {
   const ranked = [...files].sort((a, b) => fileWeight(b) - fileWeight(a) || a.localeCompare(b));
   for (const file of ranked) {
     let target = 0;
-    for (let index = 1; index < totalShards; index++) {
+    const eligibleShards = file === "scripts/lib/release-note.test.mjs" ? 1 : totalShards;
+    for (let index = 1; index < eligibleShards; index++) {
       if (buckets[index].weight < buckets[target].weight) target = index;
     }
     buckets[target].weight += fileWeight(file);
@@ -337,22 +402,39 @@ export function partitionFiles(files, totalShards, penalty = 0) {
   return buckets;
 }
 
+export function skipExpected(reason, platform = process.platform) {
+  return (platform !== "darwin" && NEEDS_A_MAC.test(reason)) || [...RUN_BY_ANOTHER_WORKFLOW, ...RUN_BY_NO_JOB_YET].some((known) => known.test(reason));
+}
+
 function runTestFile(file) {
   return new Promise((resolve) => {
     const started = Date.now();
     const chunks = [];
-    const child = spawn(process.execPath, ["--no-warnings", "--test", file], {
+    const reports = mkdtempSync(join(tmpdir(), "root-test-"));
+    const skipped = join(reports, "skipped");
+    const child = spawn(process.execPath, [
+      "--no-warnings", "--test",
+      "--test-reporter=spec", "--test-reporter-destination=stdout",
+      `--test-reporter=${SKIP_REPORTER}`, `--test-reporter-destination=${skipped}`,
+      file,
+    ], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     child.stdout.on("data", (chunk) => chunks.push(chunk));
     child.stderr.on("data", (chunk) => chunks.push(chunk));
     child.on("close", (code, signal) => {
+      const output = Buffer.concat(chunks).toString("utf8");
+      const skips = code === 0 && existsSync(skipped) ? readFileSync(skipped, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+      rmSync(reports, { recursive: true, force: true });
+      const surprises = process.env.CI ? skips.filter(({ reason }) => !skipExpected(reason)) : [];
       resolve({
         file,
-        code: code ?? 1,
+        code: (code ?? 1) || Number(surprises.length > 0),
         signal,
         durationMs: Date.now() - started,
-        output: Buffer.concat(chunks).toString("utf8"),
+        output,
+        skips,
+        surprises,
       });
     });
   });
@@ -374,6 +456,8 @@ async function runPool(files, concurrency) {
         console.error(`FAIL ${file} (${seconds}s, exit=${outcome.code}${outcome.signal ? `, signal=${outcome.signal}` : ""})`);
         if (outcome.output) process.stderr.write(outcome.output.endsWith("\n") ? outcome.output : `${outcome.output}\n`);
       }
+      for (const { name, reason } of outcome.skips) console.log(`  SKIP ${name}: ${reason || "no reason given"}`);
+      for (const { name, reason } of outcome.surprises) console.error(`::error file=${file}::"${name}" didn't run in CI: ${reason || "no reason given"}. Give this job what the test needs, or list the reason in scripts/ci/select-root-tests.mjs`);
     }
   });
   await Promise.all(workers);

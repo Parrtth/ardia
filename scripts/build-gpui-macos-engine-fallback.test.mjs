@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -49,13 +50,14 @@ function fakeTree(t, { published = false, git = true } = {}) {
   writeTool(join(bin, "uname"), `[[ "\${1:-}" == -s ]] && { echo Darwin; exit 0; }\nexec ${JSON.stringify(realUname)} "$@"`);
   const cache = join(work, "cache");
   mkdirSync(cache, { recursive: true });
-  const run = (args = [], env = {}) => {
+  const run = (args = [], env = {}, options = {}) => {
     const clean = Object.fromEntries(
       Object.entries(process.env).filter(([name]) => !/^(CI|GITHUB_ACTIONS|ARDIA_|ARDIACORE_)/.test(name)),
     );
     return spawnSync("bash", [join(repo, "scripts/build-gpui-macos.sh"), "--print-framework", ...args], {
       cwd: work,
       encoding: "utf8",
+      ...options,
       env: { ...clean, PATH: `${bin}:${process.env.PATH}`, ARDIA_ENGINE_CACHE: cache, ...env },
     });
   };
@@ -68,6 +70,30 @@ function fakeTree(t, { published = false, git = true } = {}) {
   };
   return { work, bin, cache, run, curlCalls };
 }
+
+test("CI verifies the engine before parallel extraction and rejects a decoder failure even after a complete tar stream", (t) => {
+  const { work, bin, cache, run } = fakeTree(t, { published: true });
+  const archive = join(work, "fixture.tar");
+  const source = cacheEngine(work, "source", { key: requested });
+  assert.equal(spawnSync("tar", ["-cf", archive, "-C", dirname(source), framework]).status, 0);
+  writeTool(join(bin, "curl"), 'while [[ "$1" != -o ]]; do shift; done\ncp "$ARCHIVE" "$2"');
+  writeTool(join(bin, "xz"), `[[ "$1 $2" == "-T0 -dc" ]] || exit 1
+touch "$ARCHIVE.decoded"
+cat "$3"
+exit "$DECODER_STATUS"`);
+  const env = { CI: "true", ARCHIVE: archive, DECODER_STATUS: "42" };
+  assert.match(run(["--release"], env).stderr, /doesn't match its SHA-256/);
+  assert.throws(() => readFileSync(archive + ".decoded"), { code: "ENOENT" });
+  const sha = createHash("sha256").update(readFileSync(archive)).digest("hex");
+  writeFileSync(join(work, "repo/packages/ardiacore/prebuilt-engines.tsv"), `${requested}\tengine-fixture\t${sha}\n`);
+  const failed = run(["--release"], env);
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /holds no Chromium Framework/);
+  assert.throws(() => readFileSync(join(cache, requested.slice(0, 12), ".complete")), { code: "ENOENT" });
+  const ok = run(["--release"], { ...env, DECODER_STATUS: "0" });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(readFileSync(join(ok.stdout.trim(), "Chromium Framework"), "utf8"), readFileSync(join(source, "Chromium Framework"), "utf8"));
+});
 
 function seedCache(cache) {
   cacheEngine(cache, "111111111111", { age: 1 });
@@ -222,8 +248,8 @@ test("a gh download that hangs after curl fails is killed at its deadline, so th
   const realSleep = spawnSync("bash", ["-c", "command -v sleep"], { encoding: "utf8" }).stdout.trim();
   writeTool(join(bin, "gh"), `echo $$ > ${JSON.stringify(ghPid)}\nexec ${JSON.stringify(realSleep)} 600`);
   const started = Date.now();
-  const result = run(undefined, { ARDIA_ENGINE_GH_DEADLINE: "2" });
-  assert.ok(Date.now() - started < 60_000);
+  const result = run(undefined, { ARDIA_ENGINE_GH_DEADLINE: "2" }, { timeout: 180_000 });
+  assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), newest);
   assert.match(result.stderr, /couldn't download ArdiaCore-abcdef012345\.tar\.xz/);

@@ -505,9 +505,11 @@ fn answer_host(browser: &Browser, cx: &mut TestAppContext, case: &Case, tab: Tab
             assert!(calls.contains(&call), "{}", case.name);
             let popup = ExtensionPopupView {
                 extension_id: "ext-a".into(),
+                anchor: browser.host.take_extension_anchor(),
                 name: "Alpha".into(),
                 view: None,
                 size: (280.0, 220.0),
+                content_scale: None,
                 sized: true,
             };
             browser

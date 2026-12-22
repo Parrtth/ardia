@@ -24,6 +24,7 @@ chromium-capture-wake-lock-awake-only.patch
 chromium-fullscreen-ignores-own-capture.patch
 chromium-device-emulation-size-reset.patch
 chromium-devtools-find-detach-keeps-selection.patch
+chromium-devtools-device-mode-first-fit.patch
 chromium-extension-install-prompt-hook.patch
 chromium-action-popup-hook.patch
 chromium-linux-settings-overrides.patch
@@ -117,13 +118,19 @@ chromium-lean-mode-loader-hook.patch
 chromium-ardia-container-partitions.patch
 chromium-adaptive-dark-web-content.patch
 chromium-hidden-document-pip-focus.patch
+chromium-pip-document-observer-ends-with-its-window.patch
 chromium-extension-tab-opener.patch
+chromium-user-script-listener-per-profile.patch
 chromium-hidden-window-navigate.patch
 chromium-isolated-world-trusted-events.patch
 chromium-lazy-subframe-input-hook.patch
+chromium-link-to-copy.patch
 chromium-blink-memory-monitor-off.patch
 chromium-selector-token-collector-fast-path.patch
+chromium-html-fastpath-character-references.patch
 chromium-viz-compositor-hang-watchdog.patch
+chromium-regexp-interpreter-fallback.patch
+chromium-console-flood-limit.patch
 chromium-win-rtl-unittest-domsub.patch
 chromium-win-mac-host-sdk-any-toolchain.patch
 chromium-win-app-message-pump.patch
@@ -131,6 +138,7 @@ chromium-win-hosted-browser-windows.patch
 chromium-win-app-in-browser-process.patch
 chromium-win-install-names.patch
 chromium-win-webui-user-data-dir.patch
+chromium-win-data-dir-picks-profile.patch
 chromium-win-hosted-page-fills-window.patch
 chromium-win-hosted-no-browser-shortcuts.patch
 chromium-win-relaunch-to-app.patch
@@ -145,3 +153,4 @@ chromium-win-renderer-efficiency.patch
 chromium-win-app-user-model-id.patch
 chromium-win-companion-fullscreen.patch
 chromium-win-hot-cold-split.patch
+chromium-win-cancelled-sign-out.patch

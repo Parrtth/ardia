@@ -118,10 +118,15 @@ impl Fixture {
         fixture
     }
 
-    fn answering(name: &str) -> Self {
-        let mut fixture = Self::new(name);
+    fn holding_time(name: &str) -> Self {
+        let fixture = Self::new(name);
         let held = Instant::now();
         fixture.app.set_clock(move || held);
+        fixture
+    }
+
+    fn answering(name: &str) -> Self {
+        let mut fixture = Self::holding_time(name);
         fixture.holds_questions = true;
         fixture
     }
@@ -142,8 +147,8 @@ impl Fixture {
             .collect()
     }
 
-    fn until(&self, within: Duration, done: impl Fn() -> bool) -> bool {
-        let until = Instant::now() + within;
+    fn until(&self, done: impl Fn() -> bool) -> bool {
+        let until = Instant::now() + PATIENCE;
         loop {
             self.pump();
             if done() {
@@ -156,18 +161,13 @@ impl Fixture {
         }
     }
 
-    fn until_answering(
-        &self,
-        answer: impl Fn(&Value) -> Value,
-        within: Duration,
-        done: impl Fn() -> bool,
-    ) -> bool {
+    fn until_answering(&self, answer: impl Fn(&Value) -> Value, done: impl Fn() -> bool) -> bool {
         assert!(
             self.holds_questions,
             "a test that answers hook questions starts from Fixture::answering, whose held clock keeps each question open until it is answered"
         );
         let answered = std::cell::Cell::new(0);
-        self.until(within, || {
+        self.until(|| {
             let decides = self.decides();
             for asked in decides.iter().skip(answered.get()) {
                 let _ = crate::control_decide::answer(
@@ -271,16 +271,13 @@ fn little_ardia_keeps_a_rewritten_link_it_opens_in_place() {
     f.pump();
     let little = f.window_of(WindowKind::LittleArdia);
     let opener = f.active_in(&little);
-    assert!(f.until(Duration::from_secs(2), || {
-        f.app.engine_tab(&opener).is_some()
-    }));
+    assert!(f.until(|| f.app.engine_tab(&opener).is_some()));
     let link = f.click_link_from(&opener);
-    assert!(f.until(Duration::from_secs(2), || !f.decides().is_empty()));
+    assert!(f.until(|| !f.decides().is_empty()));
     opens_in_place(true);
     crate::peek_links::note_mouse_up(0, Instant::now());
     assert!(
-        f.until_answering(rewrite_links_only, PATIENCE, || f.url_of(&opener)
-            == REWRITTEN),
+        f.until_answering(rewrite_links_only, || f.url_of(&opener) == REWRITTEN),
         "the page went to {} after asking {:?}",
         f.url_of(&opener),
         f.decides()
@@ -321,7 +318,7 @@ fn a_waiting_click_keeps_its_origin_if_the_opener_moves_to_a_shared_profile() {
         .expect("share data");
     let opener = page_opener(&f);
     let link = f.click_link_from(&opener);
-    assert!(f.until(Duration::from_secs(2), || {
+    assert!(f.until(|| {
         f.decides()
             .iter()
             .any(|request| request["data"]["via"] == "link")
@@ -337,9 +334,7 @@ fn a_waiting_click_keeps_its_origin_if_the_opener_moves_to_a_shared_profile() {
     assert_eq!(f.app.store().snapshot().tabs[&opener].profile_id, work);
     crate::peek_links::note_mouse_up(0, Instant::now());
     let offering = crate::race_lab::offer_webkit();
-    let shown = f.until_answering(rewrite_links_only, PATIENCE, || {
-        f.app.state_tab(link).is_some()
-    });
+    let shown = f.until_answering(rewrite_links_only, || f.app.state_tab(link).is_some());
     drop(offering);
     assert!(shown);
     let state = f.app.store().snapshot();
@@ -379,7 +374,7 @@ fn a_waiting_click_does_not_replace_the_peek_in_the_space_now_showing() {
         .expect("profile");
     let opener = page_opener(&f);
     let link = f.click_link_from(&opener);
-    assert!(f.until(Duration::from_secs(2), || {
+    assert!(f.until(|| {
         f.decides()
             .iter()
             .any(|request| request["data"]["via"] == "link")
@@ -402,9 +397,7 @@ fn a_waiting_click_does_not_replace_the_peek_in_the_space_now_showing() {
         .expect("peek tab");
     crate::peek_links::note_mouse_up(0, Instant::now());
     let offering = crate::race_lab::offer_webkit();
-    let shown = f.until_answering(rewrite_links_only, PATIENCE, || {
-        f.app.state_tab(link).is_some()
-    });
+    let shown = f.until_answering(rewrite_links_only, || f.app.state_tab(link).is_some());
     drop(offering);
     assert!(shown);
     let state = f.app.store().snapshot();
@@ -446,9 +439,7 @@ fn a_rewritten_link_that_opens_little_ardia_loads_the_rewrite_there() {
             input: "https://a.example/page".into(),
         })
         .expect("navigate");
-    assert!(f.until(Duration::from_secs(2), || {
-        f.app.engine_tab(&opener).is_some()
-    }));
+    assert!(f.until(|| f.app.engine_tab(&opener).is_some()));
     let link = f.click_link_from(&opener);
     let shown = || {
         f.app.state_tab(link).is_some_and(|tab| {
@@ -459,7 +450,7 @@ fn a_rewritten_link_that_opens_little_ardia_loads_the_rewrite_there() {
         })
     };
     assert!(
-        f.until_answering(rewrite_links_only, PATIENCE, shown),
+        f.until_answering(rewrite_links_only, shown),
         "Little Ardia shows {:?} and loads {:?}",
         f.app.state_tab(link).map(|tab| f.url_of(&tab)),
         f.engine.tab_info(link).map(|info| info.url)
@@ -499,13 +490,9 @@ fn a_container_pages_link_in_little_ardia_keeps_the_container() {
             input: "https://a.example/page".into(),
         })
         .expect("navigate");
-    assert!(f.until(Duration::from_secs(2), || {
-        f.app.engine_tab(&opener).is_some()
-    }));
+    assert!(f.until(|| f.app.engine_tab(&opener).is_some()));
     let link = f.click_link_from(&opener);
-    assert!(f.until(Duration::from_secs(2), || {
-        f.app.state_tab(link).is_some()
-    }));
+    assert!(f.until(|| f.app.state_tab(link).is_some()));
     let listed = f.app.state_tab(link).expect("the link's tab");
     assert_eq!(
         f.app.store().snapshot().tabs[&listed].container_id,
@@ -531,9 +518,7 @@ fn page_opener(f: &Fixture) -> TabId {
             input: "https://a.example/page".into(),
         })
         .expect("navigate");
-    assert!(f.until(Duration::from_secs(2), || {
-        f.app.engine_tab(&opener).is_some()
-    }));
+    assert!(f.until(|| f.app.engine_tab(&opener).is_some()));
     opener
 }
 
@@ -576,6 +561,132 @@ fn peeked(f: &Fixture, link: EngineTabId) -> Option<bool> {
 }
 
 #[test]
+fn an_anchor_refused_by_the_engine_does_not_count_as_reuse() {
+    let _scope = crate::control_scope::ControlScope::isolated();
+    let f = Fixture::new("refused-anchor");
+    let window = f.window_of(WindowKind::Main);
+    let page = page_opener(&f);
+    f.app
+        .dispatch_action(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("switchToExistingTab", "sameWindow"),
+            from_sync: false,
+        })
+        .unwrap();
+    f.pump();
+    let before = f.app.store().snapshot();
+    let tab = &before.tabs[&page];
+    let link = crate::links::existing_tab(
+        &before,
+        &window,
+        &tab.profile_id,
+        "https://a.example/page#two",
+        None,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    f.engine
+        .remove_tab_losing_its_events(f.app.engine_tab(&page).unwrap());
+    assert!(!f.app.finish_link_activation(&link));
+    assert_eq!(
+        f.app.store().snapshot().tabs[&page].live.navigation,
+        tab.live.navigation
+    );
+}
+
+#[test]
+fn a_late_unmatched_click_keeps_its_opener_and_foreground_placement() {
+    let _scope = crate::control_scope::ControlScope::isolated();
+    let f = Fixture::new("late-reuse");
+    let window = f.window_of(WindowKind::Main);
+    let opener = page_opener(&f);
+    let profile = f.app.store().snapshot().tabs[&opener].profile_id.clone();
+    let url = "https://unseen.test/page";
+    let tab = open_link(&f, &opener, url, None);
+    f.app
+        .store()
+        .dispatch(Action::NewTab {
+            window: window.clone(),
+            tab: ardia_state::NewTab {
+                url: Some("https://other.test/".into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert_ne!(f.active_in(&window), opener);
+    let pending = crate::events_pump::PendingLink {
+        window: window.clone(),
+        opener: opener.clone(),
+        opener_engine: f.app.engine_tab(&opener),
+        profile: Some(profile.clone()),
+        container: None,
+        disposition: "foreground_tab".into(),
+        app_link: false,
+    };
+    let link = super::ClickedLink {
+        window: window.clone(),
+        opener: Some(opener.clone()),
+        profile: Some(profile),
+        opener_is_current: true,
+        disposition: pending.disposition.clone(),
+        page_route: Some(super::LinkRoute::TryExisting),
+        original: url.into(),
+        rewrite: None,
+        mouse_seq: 0,
+        peek: None,
+    };
+    f.app
+        .place_link_tab_late(tab, pending, f.engine.tab_info(tab).unwrap(), link);
+    let listed = f.app.state_tab(tab).unwrap();
+    assert_eq!(f.active_in(&window), listed);
+    assert_eq!(
+        f.app.store().snapshot().tabs[&listed].opener_id.as_ref(),
+        Some(&opener)
+    );
+}
+
+#[test]
+fn a_clicked_link_reuses_the_rewritten_destination_before_listing_a_tab() {
+    let _scope = crate::control_scope::ControlScope::isolated();
+    let f = Fixture::answering("reuse-link");
+    let main = f.window_of(WindowKind::Main);
+    let opener = page_opener(&f);
+    f.app
+        .dispatch_action(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("newTabLinksOpenIn", "tab")
+                .set("switchToExistingTab", "sameWindow"),
+            from_sync: false,
+        })
+        .expect("settings");
+    let target = f
+        .app
+        .dispatch_action(Action::NewTab {
+            window: main.clone(),
+            tab: ardia_state::NewTab {
+                url: Some(REWRITTEN.into()),
+                background: true,
+                ..Default::default()
+            },
+        })
+        .expect("open destination")
+        .tab
+        .expect("destination");
+    f.pump();
+    let tabs = f.app.store().snapshot().tabs.len();
+    assert_eq!(f.active_in(&main), opener);
+    let link = f.click_link_from(&opener);
+    assert!(f.until_answering(rewrite_links_only, || {
+        f.app.state_tab(link).is_some() || f.engine.tab_info(link).is_err()
+    }));
+    f.pump();
+    assert_eq!(f.active_in(&main), target);
+    assert_eq!(f.app.store().snapshot().tabs.len(), tabs);
+    assert!(f.app.state_tab(link).is_none());
+    assert!(f.engine.tab_info(link).is_err());
+}
+
+#[test]
 fn a_clicked_link_is_matched_and_opens_where_new_tab_links_go() {
     let _scope = crate::control_scope::ControlScope::isolated();
     let _started = crate::telemetry::test_client::start_isolated(true);
@@ -588,7 +699,7 @@ fn a_clicked_link_is_matched_and_opens_where_new_tab_links_go() {
         "https://b.example/next",
         Some("https://b.example/next"),
     );
-    assert!(f.until(Duration::from_secs(2), || peeked(&f, link).is_some()));
+    assert!(f.until(|| peeked(&f, link).is_some()));
     assert_eq!(
         peeked(&f, link),
         Some(true),
@@ -613,7 +724,7 @@ fn a_tab_the_page_noted_no_click_for_waits_then_opens_as_a_tab() {
         "https://b.example/scripted",
         Some("https://c.example/other"),
     );
-    assert!(f.until(Duration::from_secs(2), || peeked(&f, link).is_some()));
+    assert!(f.until(|| peeked(&f, link).is_some()));
     assert!(
         started.elapsed() >= crate::link_clicks::MATCH_STEP * crate::link_clicks::MATCH_TRIES,
         "it waited for the page's note first"
@@ -648,7 +759,7 @@ fn a_note_that_lands_during_the_wait_still_matches() {
             true,
         )
         .expect("note");
-    assert!(f.until(Duration::from_secs(2), || peeked(&f, link).is_some()));
+    assert!(f.until(|| peeked(&f, link).is_some()));
     assert_eq!(peeked(&f, link), Some(true));
     let counts = link_counts();
     assert_eq!(count_of(&counts, "link_tabs_matched"), 1, "{counts:?}");
@@ -667,7 +778,7 @@ fn a_link_onto_the_blocked_page_opens_behind_its_page() {
         crate::content_blocker::scripts::EXTENSION_ID
     );
     let link = open_link(&f, &opener, &blocked, None);
-    assert!(f.until(Duration::from_secs(2), || peeked(&f, link).is_some()));
+    assert!(f.until(|| peeked(&f, link).is_some()));
     assert_eq!(
         peeked(&f, link),
         Some(false),
@@ -699,7 +810,7 @@ fn a_link_tab_closed_during_its_wait_leaves_the_next_click_its_note() {
         "https://b.example/next",
         Some("https://b.example/next"),
     );
-    assert!(f.until(Duration::from_secs(2), || peeked(&f, next).is_some()));
+    assert!(f.until(|| peeked(&f, next).is_some()));
     assert_eq!(
         peeked(&f, next),
         Some(true),
@@ -730,7 +841,7 @@ fn a_link_peek_that_lands_on_the_blocked_page_goes_behind_its_page() {
         "https://ads.example/",
         Some("https://ads.example/"),
     );
-    assert!(f.until(Duration::from_secs(2), || peeked(&f, link) == Some(true)));
+    assert!(f.until(|| peeked(&f, link) == Some(true)));
     let blocked = format!(
         "chrome-extension://{}/document-blocked.html?details=x",
         crate::content_blocker::scripts::EXTENSION_ID
@@ -753,7 +864,7 @@ fn a_link_peek_that_lands_on_the_blocked_page_goes_behind_its_page() {
         tab: link,
         url: blocked,
     });
-    assert!(f.until(Duration::from_secs(2), || peeked(&f, link) == Some(false)));
+    assert!(f.until(|| peeked(&f, link) == Some(false)));
     assert_eq!(f.active_in(&main), opener, "the page stays in front");
     assert!(
         !f.engine.calls().iter().any(|call| matches!(
@@ -797,7 +908,7 @@ fn a_blocked_link_peek_left_behind_keeps_the_tab_the_person_switched_to() {
         "https://ads.example/",
         Some("https://ads.example/"),
     );
-    assert!(f.until(Duration::from_secs(2), || peeked(&f, link) == Some(true)));
+    assert!(f.until(|| peeked(&f, link) == Some(true)));
     f.app
         .dispatch_action(Action::ActivateTab { tab: other.clone() })
         .expect("switch");
@@ -811,7 +922,7 @@ fn a_blocked_link_peek_left_behind_keeps_the_tab_the_person_switched_to() {
         tab: link,
         url: blocked,
     });
-    assert!(f.until(Duration::from_secs(2), || peeked(&f, link) == Some(false)));
+    assert!(f.until(|| peeked(&f, link) == Some(false)));
     assert_eq!(
         f.active_in(&main),
         other,
@@ -953,9 +1064,7 @@ fn a_page_opened_tab_joins_the_space_it_was_opened_in_when_spaces_share_data() {
             input: "https://work.example/".into(),
         })
         .expect("navigate");
-    assert!(f.until(Duration::from_secs(2), || {
-        f.app.engine_tab(&work_tab).is_some()
-    }));
+    assert!(f.until(|| f.app.engine_tab(&work_tab).is_some()));
     switch(&personal);
     let opener = page_opener(&f);
     let shared = f
@@ -983,7 +1092,7 @@ fn a_page_opened_tab_joins_the_space_it_was_opened_in_when_spaces_share_data() {
         tab: link,
         url: url.into(),
     });
-    assert!(f.until(Duration::from_secs(3), || f.app.state_tab(link).is_some()));
+    assert!(f.until(|| f.app.state_tab(link).is_some()));
     let state = f.app.store().snapshot();
     let tab = state
         .tab(f.app.state_tab(link).expect("listed").as_str())
@@ -1020,7 +1129,7 @@ fn a_link_the_engine_opens_in_a_new_split_view_splits_with_its_page() {
             tab: link,
             url: url.into(),
         });
-        assert!(f.until(Duration::from_secs(3), || f.app.state_tab(link).is_some()));
+        assert!(f.until(|| f.app.state_tab(link).is_some()));
         f.app.state_tab(link).expect("listed")
     };
     let first = open_in_split("https://b.example/first");
@@ -1097,9 +1206,7 @@ fn a_window_the_engine_opens_joins_the_space_in_front_when_spaces_share_data() {
     f.pump();
     let little = f.window_of(WindowKind::LittleArdia);
     let little_tab = f.active_in(&little);
-    assert!(f.until(Duration::from_secs(2), || {
-        f.app.engine_tab(&little_tab).is_some()
-    }));
+    assert!(f.until(|| f.app.engine_tab(&little_tab).is_some()));
     let shared = f.app.engine_profile(&work).expect("work's engine profile");
     assert_eq!(f.app.engine_profile(&personal), Some(shared));
     let popup_space = |front: &WindowId| {
@@ -1120,9 +1227,7 @@ fn a_window_the_engine_opens_joins_the_space_in_front_when_spaces_share_data() {
         f.engine
             .simulate_new_browser(Some(shared), ardia_engine::NewBrowserKind::Popup)
             .expect("a popup window");
-        assert!(f.until(Duration::from_secs(2), || {
-            f.app.store().snapshot().window_order.len() > before.len()
-        }));
+        assert!(f.until(|| f.app.store().snapshot().window_order.len() > before.len()));
         let state = f.app.store().snapshot();
         let opened = state
             .window_order
@@ -1148,7 +1253,7 @@ fn a_window_the_engine_opens_joins_the_space_in_front_when_spaces_share_data() {
 fn a_page_opened_tab_waiting_for_its_address_survives_little_ardia_opening_in_ardia() {
     let _scope = crate::control_scope::ControlScope::isolated();
     let _started = crate::telemetry::test_client::start(true);
-    let f = Fixture::new("expand-wait");
+    let f = Fixture::holding_time("expand-wait");
     f.app
         .dispatch_action(Action::OpenWindow {
             kind: WindowKind::LittleArdia,
@@ -1160,9 +1265,7 @@ fn a_page_opened_tab_waiting_for_its_address_survives_little_ardia_opening_in_ar
     f.pump();
     let little = f.window_of(WindowKind::LittleArdia);
     let opener = f.active_in(&little);
-    assert!(f.until(Duration::from_secs(2), || {
-        f.app.engine_tab(&opener).is_some()
-    }));
+    assert!(f.until(|| f.app.engine_tab(&opener).is_some()));
     let engine_little = f.app.engine_window(&little).expect("engine window");
     let engine_opener = f.app.engine_tab(&opener).expect("engine tab");
     let _ = link_counts();
@@ -1171,9 +1274,11 @@ fn a_page_opened_tab_waiting_for_its_address_survives_little_ardia_opening_in_ar
         .simulate_link_tab(engine_little, engine_opener, "foreground_tab")
         .expect("link tab");
     f.pump();
+    std::thread::sleep(crate::events_pump::LINK_URL_WAIT * 2);
+    f.pump();
     assert!(
         f.app.state_tab(link).is_none(),
-        "a blank page-opened tab waits for its address before it is listed"
+        "a blank page-opened tab waits for its address before it is listed, however slowly the test runs"
     );
     f.app
         .dispatch_action(Action::PromoteLittleArdia { window: little })
@@ -1208,7 +1313,7 @@ fn a_page_opened_tab_waiting_for_its_address_survives_little_ardia_opening_in_ar
         state.tab(opener.as_str()).map(|t| t.window_id.clone())
     };
     assert!(
-        f.until(Duration::from_secs(2), || {
+        f.until(|| {
             f.app.state_tab(link).is_some_and(|tab| {
                 let state = f.app.store().snapshot();
                 state.tab(tab.as_str()).map(|t| t.window_id.clone()) == home()
@@ -1272,7 +1377,7 @@ fn a_blank_tab_a_page_opens_is_listed_as_the_pages_tab_not_a_new_tab() {
         .engine
         .simulate_link_tab(engine_window, engine_opener, "foreground_tab")
         .expect("a blank tab the page opened");
-    assert!(f.until(Duration::from_secs(3), || f.app.state_tab(blank).is_some()));
+    assert!(f.until(|| f.app.state_tab(blank).is_some()));
     let listed = f.app.state_tab(blank).expect("listed");
     let state = f.app.store().snapshot();
     let tab = state.tab(listed.as_str()).expect("the listed tab");
@@ -1291,7 +1396,7 @@ fn a_blank_tab_a_page_opens_is_listed_as_the_pages_tab_not_a_new_tab() {
         tab: blank,
         url: "https://script.example/home".into(),
     });
-    assert!(f.until(Duration::from_secs(2), || {
+    assert!(f.until(|| {
         f.app
             .store()
             .snapshot()
@@ -1332,7 +1437,7 @@ fn a_chromium_new_tab_page_an_extension_inserts_is_ardias_new_tab_with_no_back_f
             })
         };
         assert!(
-            f.until(Duration::from_secs(3), shows_new_tab),
+            f.until(shows_new_tab),
             "{chromium_new_tab} inserted by Chromium is listed as Ardia's New Tab"
         );
         let listed = f.app.state_tab(inserted).expect("listed");

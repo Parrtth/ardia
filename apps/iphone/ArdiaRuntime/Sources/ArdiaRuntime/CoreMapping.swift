@@ -63,6 +63,7 @@ nonisolated enum CoreMapping {
     case .newerSchema: .newerSchema
     case .protectedDataUnavailable: .protectedDataUnavailable
     case .io: .io
+    case .changeDropped: .changeDropped
     }
   }
 
@@ -70,7 +71,8 @@ nonisolated enum CoreMapping {
     switch code {
     case .wrongPhrase, .badKeys: .wrongPhrase
     case .damaged, .stateUnreadable: .damaged
-    case .folderMissing, .folderUnavailable: .folderUnreadable
+    case .folderMissing: .folderUnreadable
+    case .folderUnavailable: .notConnected
     case .folderTimedOut: .deadline
     case .retired, .refused, .alreadyRunning, .stateUnavailable, .couldNotSave, .noRandom, .folderTooLarge, .failed: .notConnected
     }
@@ -147,9 +149,10 @@ nonisolated enum CoreMapping {
     switch event {
     case .tabsChanged(let revision, _): .tabsChanged(revision: revision)
     case .historyChanged: .historyChanged
+    case .iconsUnlisted: .iconsUnlisted
     case .bookmarksChanged: .bookmarksChanged
     case .downloadsChanged: .downloadsChanged
-    case .spacesChanged: .tabsChanged(revision: 0)
+    case .spacesChanged: .spacesChanged
     case .settingsChanged: .settingsChanged
     case .outboxIngested(let count): .outboxIngested(count: count)
     case .outboxWaiting(let count): .outboxWaiting(count: count)

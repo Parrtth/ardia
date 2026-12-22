@@ -59,7 +59,7 @@ impl Serialize for Session<'_> {
             "windowOrder" => Sequence(windows.map(|w| &w.id)),
             "focusedWindowId" => state.focus_order.iter().find(|id| saved.contains(id)),
             "lastProfileId" => state.last_profile_id,
-            "tabs" => Table(state.tabs.values().filter(|t| saved.contains(&t.window_id) && !t.profile_id.is_incognito() && !t.live.peek).map(|t| (&t.id, t)), tables),
+            "tabs" => Table(state.tabs.values().filter(|t| saved.contains(&t.window_id) && !t.profile_id.is_incognito() && !t.live.peek).map(|t| (&t.id, t.saved())), tables),
             "groups" => Table(state.groups.values().filter(|g| saved.contains(&g.window_id)).map(|g| (&g.id, g)), tables),
             "splits" => Table(state.splits.values().filter(|v| saved.contains(&v.window_id)).map(|v| (&v.id, v)), tables),
             "closedTabs" => Sequence(closed.tabs.iter().filter(|c| !c.tab.profile_id.is_incognito())),
@@ -72,6 +72,9 @@ impl Serialize for Session<'_> {
             "deletedGroups" => Sequence(closed.deleted_groups.iter().filter(|c| c.tabs.iter().all(|t| !t.profile_id.is_incognito()))),
             "cleanedTabs" => Sequence(closed.cleaned_tabs.iter().filter(|c| !c.tab.profile_id.is_incognito())),
             "version" => WRITTEN_SESSION_VERSION,
+        }
+        if !persisted.data_to_delete.is_empty() {
+            out.serialize_entry("profileDataToDelete", &persisted.data_to_delete)?;
         }
         out.end()
     }

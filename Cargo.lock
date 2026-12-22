@@ -254,9 +254,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "ardia-app"
 version = "0.3.0"
 dependencies = [
+ "anstream",
  "anyhow",
  "ardia-crypto",
  "ardia-dev-dylib",
@@ -332,6 +342,7 @@ dependencies = [
  "windows-registry 0.6.1",
  "windows-sys 0.61.2",
  "x11rb",
+ "xkeysym",
  "zed-reqwest",
  "zeroize",
 ]
@@ -421,6 +432,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ardia-doctor"
+version = "0.3.0"
+dependencies = [
+ "ardia-units",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ardia-engine"
 version = "0.3.0"
 dependencies = [
@@ -445,6 +465,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ardia-engine-ipc"
+version = "0.3.0"
+dependencies = [
+ "ardia-platform",
+ "libc",
+ "log",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ardia-ffi"
 version = "0.1.0"
 dependencies = [
@@ -453,6 +483,10 @@ dependencies = [
  "serde_json",
  "zeroize",
 ]
+
+[[package]]
+name = "ardia-flight-recorder"
+version = "0.3.0"
 
 [[package]]
 name = "ardia-fs"
@@ -540,6 +574,7 @@ dependencies = [
  "ardia-browsing-core",
  "ardia-content-rules",
  "ardia-ffi",
+ "ardia-flight-recorder",
  "ardia-import-ffi",
  "ardia-mobile-store",
  "ardia-mobile-sync",
@@ -599,6 +634,10 @@ name = "ardia-mobile-ux"
 version = "0.3.0"
 
 [[package]]
+name = "ardia-motion"
+version = "0.3.0"
+
+[[package]]
 name = "ardia-omnibox"
 version = "0.3.0"
 dependencies = [
@@ -619,17 +658,27 @@ dependencies = [
 [[package]]
 name = "ardia-platform"
 version = "0.3.0"
+dependencies = [
+ "libc",
+ "objc2 0.6.5",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "ardia-profile"
 version = "0.3.0"
 dependencies = [
+ "ardia-flight-recorder",
+ "ardia-fs",
+ "ardia-platform",
  "libc",
  "log",
  "mach2",
  "parking_lot",
  "proptest",
  "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -667,9 +716,12 @@ dependencies = [
 name = "ardia-state"
 version = "0.3.0"
 dependencies = [
+ "arc-swap",
  "ardia-browsing-core",
  "ardia-import-core",
+ "ardia-mobile-store",
  "ardia-omnibox",
+ "ardia-platform",
  "ardia-profile",
  "ardia-shell-migration",
  "ardia-sync-core",
@@ -701,12 +753,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ardia-storage"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "parking_lot",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ardia-sync"
 version = "0.3.0"
 dependencies = [
  "ardia-engine",
  "ardia-fs",
  "ardia-mobile-sync",
+ "ardia-platform",
  "ardia-profile",
  "ardia-state",
  "ardia-sync-protocol",
@@ -762,6 +828,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "vstd",
 ]
 
 [[package]]
@@ -775,6 +842,8 @@ dependencies = [
 name = "ardia-telemetry"
 version = "0.3.0"
 dependencies = [
+ "ardia-fs",
+ "ardia-platform",
  "futures",
  "libc",
  "log",
@@ -805,12 +874,19 @@ dependencies = [
  "gpui_platform",
  "gpui_windows",
  "image",
+ "indexmap",
+ "log",
+ "memchr",
  "mio",
  "objc2-quartz-core 0.3.2",
  "object 0.40.0",
+ "once_cell",
  "raw-window-handle",
  "scheduler",
+ "serde",
+ "serde_core",
  "stateright",
+ "tokio",
  "util_macros",
  "windows 0.62.2",
  "windows-sys 0.61.2",
@@ -869,6 +945,10 @@ version = "0.3.0"
 dependencies = [
  "uniffi",
 ]
+
+[[package]]
+name = "ardia-units"
+version = "0.3.0"
 
 [[package]]
 name = "ardia-update-core"
@@ -1831,6 +1911,12 @@ checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
 ]
+
+[[package]]
+name = "convert_case"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
 
 [[package]]
 name = "convert_case"
@@ -3167,7 +3253,9 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "collections",
+ "cosmic-text",
  "filedescriptor",
+ "fontconfig-parser",
  "futures",
  "gpui",
  "gpui_util",
@@ -3181,9 +3269,13 @@ dependencies = [
  "open",
  "parking_lot",
  "raw-window-handle",
+ "serde",
+ "serde_json",
  "smallvec",
  "smol",
  "strum",
+ "sys-locale",
+ "tempfile",
  "url",
  "uuid",
  "wayland-backend",
@@ -7386,6 +7478,17 @@ dependencies = [
 
 [[package]]
 name = "synstructure"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "synstructure"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
@@ -8244,10 +8347,75 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "verus_builtin"
+version = "0.0.0-2026-11-22-0344"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd4bce6a5fe5fb9bfca2949a689a7b92e80d35f50e2ba3e9ba87dfb63f2337e1"
+
+[[package]]
+name = "verus_builtin_macros"
+version = "0.0.0-2026-11-22-0344"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aa86fd414dfa7694a49811c7b907a7500d129d2a5b4c3a6c0671af0defec2a0"
+dependencies = [
+ "convert_case 0.4.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "synstructure 0.13.2",
+ "verus_prettyplease",
+ "verus_syn",
+]
+
+[[package]]
+name = "verus_prettyplease"
+version = "0.0.0-2026-11-01-0251"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b2cf0618d8d5ed0cde78122effaf56f5be0a0d0e0f9066735fa9f17d6ba6a4a"
+dependencies = [
+ "proc-macro2",
+ "verus_syn",
+]
+
+[[package]]
+name = "verus_state_machines_macros"
+version = "0.0.0-2026-11-29-0413"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6115749e4ca647343b434a98bc7c053978c57f3cf0235cf9c3097210f7473d8e"
+dependencies = [
+ "indexmap",
+ "proc-macro2",
+ "quote",
+ "verus_syn",
+]
+
+[[package]]
+name = "verus_syn"
+version = "0.0.0-2026-11-01-0251"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "461620a5ec0fb547ba398e42fb25a017bd8764798a32099eed73c77dd979ac39"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
 name = "vsimd"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
+
+[[package]]
+name = "vstd"
+version = "0.0.0-2026-11-29-0413"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a393f809bd8e9a34371dc54e8715af43677a4596d04738f941a93483eb7f80d"
+dependencies = [
+ "verus_builtin",
+ "verus_builtin_macros",
+ "verus_state_machines_macros",
+]
 
 [[package]]
 name = "vswhom"
@@ -9414,7 +9582,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
- "synstructure",
+ "synstructure 0.14.0",
 ]
 
 [[package]]
@@ -9718,7 +9886,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
- "synstructure",
+ "synstructure 0.14.0",
 ]
 
 [[package]]

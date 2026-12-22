@@ -11,6 +11,8 @@ pub(crate) mod control_peer;
 #[cfg(test)]
 #[path = "../system_contrast/desktop.rs"]
 mod desktop_contrast;
+#[path = "../global_hotkey/windows.rs"]
+pub(crate) mod global_hotkey;
 #[path = "../hosted_desktop/platform.rs"]
 pub(crate) mod hosted_desktop;
 #[path = "../ipc/platform/launch.rs"]
@@ -21,6 +23,8 @@ mod lease_tests;
 #[cfg(test)]
 #[path = "../system_probe/linux_login.rs"]
 pub(crate) mod linux_login;
+#[path = "../menu_bridge/windows.rs"]
+pub mod native_menu;
 #[cfg(test)]
 #[path = "../webkit/host/notification_tests.rs"]
 mod notification_tests;
@@ -43,10 +47,16 @@ pub(crate) mod proc_stats;
 mod proc_stats_tests;
 #[path = "../plugins/programs/os/windows.rs"]
 pub(crate) mod program_layout;
+#[path = "../relaunch/environment.rs"]
+mod relaunch_environment;
 #[path = "../plugins/v3/safe_mode/windows.rs"]
 pub(crate) mod safe_mode;
+#[path = "../screen_capture/windows.rs"]
+pub(crate) mod screen_capture;
 #[path = "../system_setup/windows.rs"]
 pub(crate) mod setup_driver;
+#[path = "../shell/platform/native.rs"]
+pub(crate) mod shell_backend;
 #[path = "../sync_engine/keys/adopting.rs"]
 pub(crate) mod sync_key_adoption;
 #[path = "../sync_engine/keys/windows.rs"]
@@ -65,10 +75,19 @@ pub(crate) mod update_worker;
 #[path = "../premain/uptime.rs"]
 pub(crate) mod uptime;
 
-pub(crate) use crate::boot::platform as launch;
+pub(crate) use crate::platform::boot as launch;
 
 pub(crate) const DESKTOP_OS: Option<ardia_platform::OsKind> = Some(ardia_platform::OsKind::Windows);
 
 pub(crate) fn observe_contrast(_: std::sync::Weak<crate::coordinator::AppCoordinator>) {}
 
 pub(crate) use update_relaunch::take_update;
+pub(crate) use update_relaunch::{UpdateFlags, update_flags};
+
+#[path = "../updater"]
+pub mod updater {
+    #[path = "desktop/active.rs"]
+    pub(crate) mod platform;
+
+    include!("../updater/mod.rs");
+}

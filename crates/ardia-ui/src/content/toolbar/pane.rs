@@ -5,9 +5,8 @@ use ardia_theme::layout::toolbar;
 use gpui::{AnyElement, MouseButton, SharedString, div, prelude::*};
 
 use super::{
-    Bar, FIELD_TEXT_LEFT, FIELD_TRAILING_INSET, FieldButtons, LOCK_GAP, LOCK_LEFT, LOCK_WIDTH,
-    ToolbarInk, ToolbarPlan, capture_icon, capture_tooltip, insecure, pane_owns_incognito,
-    send_all,
+    Bar, FIELD_TEXT_LEFT, FieldButtons, LOCK_GAP, LOCK_LEFT, LOCK_WIDTH, ToolbarInk, ToolbarPlan,
+    capture_icon, capture_tooltip, insecure, pane_owns_incognito,
 };
 use crate::content::toolbar_menus::PaneMenu;
 use crate::host_data::MediaCapture;
@@ -48,7 +47,7 @@ impl PaneBadges {
         } else {
             FIELD_TEXT_LEFT
         };
-        leading + row.field_button + FIELD_TRAILING_INSET
+        leading + row.field_button + ardia_theme::tokens::space::XS
     }
 
     pub fn bar_height(self, state: &BrowserState, layout: &ChromeLayout, rect: Rect) -> f32 {
@@ -67,6 +66,7 @@ impl PaneBadges {
         ink: ToolbarInk,
         height: f32,
         left: f32,
+        button_radius: f32,
     ) -> impl Iterator<Item = AnyElement> {
         let badge = |id: &'static str, margin: f32, title: &'static str| {
             div()
@@ -98,29 +98,22 @@ impl PaneBadges {
             } else {
                 ink.secondary
             };
-            let focus = (!c.is_active(&tab.id)).then(|| {
-                Msg::Store(ardia_state::Action::ActivateTab {
-                    tab: tab.id.clone(),
-                })
-            });
-            let site = Msg::TogglePopover(Popover::SiteControls);
-            let messages = focus.into_iter().chain([site]).collect();
             div()
                 .flex_none()
                 .ml(px(if self.incognito { 0. } else { left }))
-                .child(
+                .child(super::toolbar_popover_button(
+                    c,
+                    &tab.id,
+                    Popover::SiteControls,
+                    "url-lock",
                     IconButton::new("url-lock", Icon::LockWarning, c.p)
                         .selector("url-lock")
-                        .square(
-                            LOCK_WIDTH.min(height),
-                            crate::primitives::tokens::radius::badge(),
-                        )
+                        .square(LOCK_WIDTH.min(height), button_radius)
                         .glyph(height.min(crate::primitives::tokens::icon_size::L))
                         .color(color)
                         .fills(ink.hover, ink.pressed)
-                        .tooltip(title, c.p)
-                        .on_click(send_all(c.emit, messages)),
-                )
+                        .tooltip(title, c.p),
+                ))
                 .into_any_element()
         });
         incognito.into_iter().chain(warning)
@@ -200,8 +193,8 @@ impl ToolbarPlan {
         self.fold_navigation(row, minimum, self.field_left + self.field_width);
     }
 
-    pub(super) fn slide_toggle(&mut self, drift: f32) {
-        let shift = drift.min(toggle_pitch());
+    pub(super) fn slide_toggle(&mut self, row: &toolbar::ToolbarRow, drift: f32) {
+        let shift = drift.min(row.button_pitch());
         self.field_left -= shift;
         self.field_width += shift;
         self.toggle_end = (self.toggle_end - drift).max(0.0);
@@ -224,10 +217,6 @@ pub struct PaneOverflow {
     pub folded: Option<MediaCapture>,
     pub buttons: Option<FieldButtons>,
     pub tools: bool,
-}
-
-pub(super) fn toggle_pitch() -> f32 {
-    toolbar::ICON_CENTERS[1] - toolbar::ICON_CENTERS[0]
 }
 
 pub(super) fn pane_buttons(
@@ -282,6 +271,7 @@ fn toolbar_menu(c: &Chrome, tab: &Tab, folded: bool, overflow: PaneOverflow) -> 
         window: c.window.id.clone(),
         split: c.state.split_of(tab.id.as_str()).map(|s| s.id.clone()),
         active: c.is_active(&tab.id),
+        anchor: Default::default(),
         history: folded
             .then(|| crate::content::nav_buttons::history_of(c.state, tab, c.host.as_ref())),
         loading: (folded && super::reload_enabled(tab)).then_some(tab.live.loading),
@@ -305,11 +295,19 @@ pub(super) fn navigation_button(
     let row = bar.row;
     let menu = toolbar_menu(bar.c, tab, true, overflow);
     let emit = bar.c.emit.clone();
+    let anchor =
+        crate::window::hover_hold::ToolbarPopoverTrigger::new(bar.c, &tab.id, "toolbar-navigation");
+    let measured = anchor.clone();
     div()
         .absolute()
         .left(px(left))
         .top(px(row.center - row.button / 2.0))
         .on_mouse_down(MouseButton::Right, window_menu::control_press)
+        .on_children_prepainted(move |children, window, _| {
+            if let Some(bounds) = children.first() {
+                measured.measure(*bounds, window);
+            }
+        })
         .child(
             IconButton::new("toolbar-navigation", Icon::Ellipsis, bar.c.p)
                 .selector("toolbar-navigation")
@@ -319,11 +317,11 @@ pub(super) fn navigation_button(
                 .fills(bar.ink.hover, bar.ink.pressed)
                 .tooltip("Navigation", bar.c.p)
                 .on_click(move |event, window, cx| {
-                    emit.send(
-                        Msg::Menu(Some((menu.clone(), event.position()))),
-                        window,
-                        cx,
-                    )
+                    let mut menu = menu.clone();
+                    if let MenuTarget::PaneToolbar(pane) = &mut menu {
+                        pane.anchor = anchor.anchor(event.position());
+                    }
+                    emit.send(Msg::Menu(Some((menu, event.position()))), window, cx)
                 }),
         )
         .into_any_element()
@@ -366,12 +364,17 @@ pub fn pane_controls(
     } else {
         MenuTarget::SplitPane(tab.id.clone())
     };
-    let stale = c.ui.menu.as_ref().is_some_and(|(open, _)| match open {
-        MenuTarget::PaneToolbar(PaneMenu { tab: id, .. }) | MenuTarget::SplitPane(id) => {
-            id == &tab.id && open != &menu
-        }
-        _ => false,
-    });
+    let stale =
+        c.ui.menu
+            .as_ref()
+            .is_some_and(|(open, _)| match (open, &menu) {
+                (MenuTarget::PaneToolbar(open), MenuTarget::PaneToolbar(current)) => {
+                    open.tab == tab.id && !open.same_items(current)
+                }
+                (MenuTarget::PaneToolbar(open), _) => open.tab == tab.id,
+                (MenuTarget::SplitPane(id), _) => id == &tab.id && open != &menu,
+                _ => false,
+            });
     let split_selector = tab.id.clone();
     let close_selector = tab.id.clone();
     let (hover, pressed) = (ink.hover, ink.pressed);
@@ -389,6 +392,8 @@ pub fn pane_controls(
         false,
         (hover, pressed),
     );
+    let anchor = crate::window::hover_hold::ToolbarPopoverTrigger::new(c, &tab.id, split_id);
+    let measured = anchor.clone();
     let split = button
         .debug_selector(move || format!("{split_id}:{split_selector}"))
         .tooltip(crate::primitives::controls::tooltip(title, c.p))
@@ -420,13 +425,22 @@ pub fn pane_controls(
                 return;
             }
             source.note_use();
-            split_emit.send(
-                Msg::Menu(Some((menu.clone(), event.position()))),
-                window,
-                cx,
-            )
+            let mut menu = menu.clone();
+            if let MenuTarget::PaneToolbar(pane) = &mut menu {
+                pane.anchor = anchor.anchor(event.position());
+            }
+            split_emit.send(Msg::Menu(Some((menu, event.position()))), window, cx)
         })
         .child(icon(glyph, glyph_size, color))
+        .into_any_element();
+    let split = div()
+        .flex_none()
+        .on_children_prepainted(move |children, window, _| {
+            if let Some(bounds) = children.first() {
+                measured.measure(*bounds, window);
+            }
+        })
+        .child(split)
         .into_any_element();
     let close = (!folded).then(|| {
         div()
@@ -445,13 +459,13 @@ pub fn pane_controls(
             .into_any_element()
     });
     look.badges
-        .elements(c, tab, ink, look.square.min(LOCK_WIDTH), 0.0)
+        .elements(c, tab, ink, look.square.min(LOCK_WIDTH), 0.0, look.radius)
         .chain([split])
         .chain(close)
 }
 
 pub fn has_lower_row(layout: &ChromeLayout, pane_y: f32) -> bool {
-    pane_y > 0.5 && layout.toolbar > 0.0
+    pane_y > 0.5 && layout.toolbar_row > 0.0
 }
 
 pub fn lower_pane_bar(c: &Chrome, tab: &Tab, rect: Rect) -> f32 {

@@ -2,6 +2,7 @@ use ardia_engine::Rect as EngineRect;
 use ardia_state::TabId;
 use ardia_state::model::{EffectiveLayout, Orientation};
 use ardia_state::splits::{SplitSlot, SplitView as Split};
+use ardia_state::tabs::Tab;
 use gpui::{AnyElement as El, Corners, IntoElement, ParentElement, Pixels, Styled, Window, div};
 
 use crate::content::split_view::{Divider, build_split_geometry, cut, pane_rects, split_geometry};
@@ -309,11 +310,11 @@ impl BrowserWindowView {
         &mut self,
         layout: &mut ChromeLayout,
         active: Option<&TabId>,
-        dock: bool,
+        now: std::time::Instant,
         panel: bool,
         window: &Window,
     ) -> Option<Rect> {
-        let nat = layout.native_page(dock, panel);
+        let nat = layout.native_page(self.dock_holds_page(now), panel);
         let held = (nat.w > layout.page().w).then_some(nat);
         if let Some(tab) = active.filter(|t| self.state.split_of(t.as_str()).is_none()) {
             crate::content::split_view::note_whole(&self.window_id, tab);
@@ -324,6 +325,13 @@ impl BrowserWindowView {
             let sp = active.and_then(|t| self.state.split_of(t.as_str()));
             let (g, r) = (layout.frame.split_gap, Raster::new(sc));
             layout.card = quantize_held_card(layout.card, h, sp.map(std::sync::Arc::as_ref), g, r);
+        } else if self.dock.running(now) && layout.layout != EffectiveLayout::TopStrip {
+            let r = Raster::new(sc);
+            let card = &mut layout.card;
+            let left = r.device_dots(card.x);
+            let right = r.device_dots(card.right());
+            card.x = r.points(left);
+            card.w = r.points(right - left);
         }
         self.layout = Some(*layout);
         held
@@ -352,6 +360,41 @@ impl BrowserWindowView {
             }
         }
         page
+    }
+    pub(crate) fn prompt_target<'a>(
+        &'a self,
+        c: &Chrome,
+        page: Rect,
+        active: Option<&'a Tab>,
+        shown: bool,
+    ) -> Option<(&'a Tab, Rect)> {
+        let active = active.filter(|_| shown)?;
+        Some(match self.state.fullscreen_tab(self.window_id.as_str()) {
+            Some(full) => (full, page),
+            None => (active, self.prompt_page(c, page, active)),
+        })
+    }
+    pub(crate) fn pane_page(&self, c: &Chrome, page: Rect, tab: &TabId, room: (f32, f32)) -> Rect {
+        let full = self.state.fullscreen_tab(self.window_id.as_str()).is_some();
+        let split = !full && self.state.split_of(tab.as_str()).is_some();
+        let Some(tab) = self.state.tab(tab.as_str()).filter(|_| split) else {
+            return page;
+        };
+        let pane = self.prompt_page(c, page, tab);
+        let w = pane.w.max(room.0.min(page.w));
+        let h = pane.h.max(room.1.min(page.h));
+        Rect::new(
+            pane.x.min(page.right() - w),
+            pane.y.min(page.bottom() - h),
+            w,
+            h,
+        )
+    }
+    pub(crate) fn prompt_page(&self, c: &Chrome, page: Rect, tab: &Tab) -> Rect {
+        let pane = self.active_pane(page, &tab.id);
+        let local = Rect::new(pane.x - page.x, pane.y - page.y, pane.w, pane.h);
+        let bar = crate::content::toolbar::lower_pane_bar(c, tab, local);
+        Rect::new(pane.x, pane.y + bar, pane.w, (pane.h - bar).max(0.0))
     }
 }
 

@@ -40,9 +40,9 @@ impl RelaunchFlags {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RelaunchTarget {
     pub(crate) program: PathBuf,
-    data_dir: PathBuf,
-    named: bool,
-    background: bool,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) named: bool,
+    pub(crate) background: bool,
     pub(crate) flags: RelaunchFlags,
 }
 
@@ -85,50 +85,50 @@ impl RelaunchTarget {
         })
     }
 
-    #[cfg(any(windows, target_os = "linux", test))]
-    pub(crate) fn apply_environment(&self, command: &mut std::process::Command) {
-        use crate::cli::{BACKGROUND_ENV, DATA_DIR_ENV};
-        command.env_remove(DATA_DIR_ENV).env_remove(BACKGROUND_ENV);
-        if self.named {
-            command.env(DATA_DIR_ENV, &self.data_dir);
-        }
-        if self.background {
-            command.env(BACKGROUND_ENV, "1");
-        }
-    }
-
     pub(crate) fn start(&self) -> std::io::Result<()> {
         if !platform::available(&self.program) {
             return Err(std::io::Error::other("restart target no longer available"));
         }
         platform::start(self)
     }
+
+    pub(crate) fn start_at_quit(self) -> std::io::Result<()> {
+        use crate::windows_updates::{START_LIMIT, answer_within};
+        answer_within(START_LIMIT, move |_| self.start())?
+            .unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into()))
+    }
 }
 
 pub(crate) fn if_chosen(app: &AppCoordinator) {
+    if let Some(start) = chosen(app) {
+        start();
+    }
+}
+
+pub(crate) fn chosen(app: &AppCoordinator) -> Option<Box<dyn FnOnce()>> {
     let committed = app.quit_relaunches();
     if let Some(update) = take_update(committed) {
-        match update.start() {
-            Ok(()) => ardia_telemetry::counts::count("linux_update_relaunches"),
-            Err(problem) => log::warn!("[updater] couldn't relaunch into the update: {problem}"),
-        }
-        return;
+        return Some(Box::new(move || {
+            if let Err(problem) = update.start_at_quit() {
+                log::warn!("[updater] couldn't relaunch into the update: {problem}");
+            }
+        }));
     }
     if !committed {
-        return;
+        return None;
     }
     let target = app.bridge.lock().relaunch.take();
     let Some(target) = target else {
         log::warn!("no app to relaunch");
-        return;
+        return None;
     };
-    match target.start() {
+    Some(Box::new(move || match target.start_at_quit() {
         Ok(()) => ardia_telemetry::counts::count("app_relaunch_waiters_started"),
         Err(problem) => {
             ardia_telemetry::counts::count("app_relaunch_waiter_failures");
             log::warn!("couldn't start the relaunch: {problem}");
         }
-    }
+    }))
 }
 
 #[cfg(all(test, unix))]

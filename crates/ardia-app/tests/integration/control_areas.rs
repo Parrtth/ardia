@@ -16,13 +16,10 @@ use serde_json::{Value, json};
 
 use crate::common::fresh_store;
 
-#[cfg(target_os = "macos")]
-mod files;
-
-struct Rig {
-    app: Arc<AppCoordinator>,
-    engine: Arc<MockBrowserEngine>,
-    _dir: tempfile::TempDir,
+pub(crate) struct Rig {
+    pub(crate) app: Arc<AppCoordinator>,
+    pub(crate) engine: Arc<MockBrowserEngine>,
+    pub(crate) _dir: tempfile::TempDir,
     _server: ControlServer,
     writer: UnixStream,
     lines: Receiver<Option<Value>>,
@@ -31,7 +28,7 @@ struct Rig {
 }
 
 impl Rig {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::configured(false)
     }
 
@@ -119,7 +116,7 @@ impl Rig {
         }
     }
 
-    fn result(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) fn result(&mut self, method: &str, params: Value) -> Value {
         let reply = self.reply(method, params);
         assert!(
             reply.get("error").is_none(),
@@ -140,6 +137,24 @@ impl Rig {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn ask_then_hang_up(&mut self, method: &str, params: Value) {
+        self.app.hold_confirmations();
+        let path = self._dir.path().join("ArdiaControl.sock");
+        let mut leaving = UnixStream::connect(path).expect("connect");
+        let line = json!({ "id": 1, "method": method, "params": params });
+        writeln!(leaving, "{line}").expect("write");
+        self.until("the question", |rig| {
+            (rig.app.held_confirmations() == 1).then_some(())
+        });
+        drop(leaving);
+        self.until("the question to close with its program", |rig| {
+            (rig.app.held_confirmations() == 0).then_some(())
+        });
+        self.app.answer_held_confirmations(true);
+        self.app.pump();
+        self.app.poll_parked();
     }
 
     fn reply_answering(&mut self, method: &str, params: Value, yes: bool) -> Value {
@@ -170,7 +185,7 @@ impl Rig {
         }
     }
 
-    fn error(&mut self, method: &str, params: Value) -> (String, String) {
+    pub(crate) fn error(&mut self, method: &str, params: Value) -> (String, String) {
         let reply = self.reply(method, params);
         let error = &reply["error"];
         assert!(error.is_object(), "{method} should fail: {reply}");
@@ -180,12 +195,12 @@ impl Rig {
         )
     }
 
-    fn window(&self) -> WindowId {
+    pub(crate) fn window(&self) -> WindowId {
         let state = self.app.store().snapshot();
         state.window_order[0].clone()
     }
 
-    fn open(&self, url: &str) -> TabId {
+    pub(crate) fn open(&self, url: &str) -> TabId {
         let outcome = self
             .app
             .dispatch_action(Action::NewTab {
@@ -201,7 +216,7 @@ impl Rig {
     }
 }
 
-fn err(code: &str, message: &str) -> (String, String) {
+pub(crate) fn err(code: &str, message: &str) -> (String, String) {
     (code.into(), message.into())
 }
 
@@ -880,6 +895,12 @@ fn a_synced_profile_from_another_device_is_added_and_removed_through_the_socket(
         offered(&mut rig).as_deref(),
         Some(sync_id.as_str()),
         "Cancel keeps it"
+    );
+    rig.ask_then_hang_up("sync.removeRemoteProfile", json!({ "syncId": sync_id }));
+    assert_eq!(
+        offered(&mut rig).as_deref(),
+        Some(sync_id.as_str()),
+        "a yes for a program that left removes nothing"
     );
     let removed = rig.reply_answering(
         "sync.removeRemoteProfile",

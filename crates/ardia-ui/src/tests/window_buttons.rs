@@ -7,7 +7,7 @@ use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
 
 use super::support::{AnyWindow, Browser, OpenWindow};
 use crate::UiHost;
-use crate::window::caption_buttons::draw_as;
+use crate::window::caption_buttons::{corner_in_strip, draw_as};
 
 const LIGHT: f32 = 14.0;
 const LIGHT_PITCH: f32 = 23.0;
@@ -24,6 +24,7 @@ impl DrawnAsLinux {
 impl Drop for DrawnAsLinux {
     fn drop(&mut self) {
         draw_as(None);
+        crate::window::client_frame::run_on_desktop("");
         crate::sidebar::motion_clock::run_freely();
     }
 }
@@ -1304,6 +1305,16 @@ fn linux_corners_follow_tiling_maximize_and_fullscreen(cx: &mut TestAppContext) 
             assert_eq!(outer_corners(window, cx), [expected; 4]);
         }
     }
+    for (desktop, expected) in [("Hyprland", 0.), ("ubuntu:GNOME", 16.)] {
+        crate::window::client_frame::run_on_desktop(desktop);
+        assert_eq!(outer_corners(window, cx), [expected; 4], "{desktop}");
+        assert!(
+            VisualTestContext::from_window(window, cx)
+                .debug_bounds("resize-edge-bottom-right")
+                .is_some(),
+            "{desktop}: the window still resizes from its corners"
+        );
+    }
 }
 
 #[gpui::test]
@@ -2063,6 +2074,174 @@ fn linux_window_buttons_never_sit_on_the_page_on_any_desktop(cx: &mut TestAppCon
     frame_decorations(browser.handle.into(), cx, false);
 }
 
+const BESIDE_THE_CARD: [&str; 5] = [
+    "extension-side-panel",
+    "dock-rail-left",
+    "dock-rail-right",
+    "dock-rail-top",
+    "dock-rail-bottom",
+];
+
+fn assert_off_panels_and_rails(browser: &Browser, cx: &mut TestAppContext, case: &str) {
+    let page = page_rect(browser, cx);
+    let in_strip = browser.view(cx, |view| view.layout.is_some_and(|l| corner_in_strip(&l)));
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.run_until_parked();
+    let groups: Vec<(&str, Bounds<Pixels>)> = WINDOW_BUTTON_GROUPS
+        .into_iter()
+        .filter_map(|group| visual.debug_bounds(group).map(|at| (group, at)))
+        .filter(|(group, at)| {
+            *group == "window-controls" || (!in_strip && at.size.width <= page.size.width)
+        })
+        .collect();
+    if let Some((_, controls)) = groups.iter().find(|(group, _)| *group == "window-controls") {
+        assert!(
+            !overlap(*controls, page),
+            "{case}: the window buttons' clip {controls:?} reaches the web page {page:?}"
+        );
+    }
+    let shown: Vec<(&str, Bounds<Pixels>)> = ON_THE_PAGE_NEVER
+        .into_iter()
+        .filter_map(|selector| visual.debug_bounds(selector).map(|at| (selector, at)))
+        .flat_map(|(selector, at)| {
+            groups
+                .iter()
+                .filter(move |(_, group)| overlap(at, *group))
+                .map(move |(_, group)| (selector, at.intersect(group)))
+        })
+        .collect();
+    for panel in BESIDE_THE_CARD {
+        let Some(covering) = visual.debug_bounds(panel) else {
+            continue;
+        };
+        for (group, at) in &groups {
+            assert!(
+                !overlap(*at, covering),
+                "{case}: {group} {at:?} reaches the {panel} {covering:?}"
+            );
+        }
+        for (selector, at) in &shown {
+            assert!(
+                !overlap(*at, covering),
+                "{case}: {selector} {at:?} sits on the {panel} {covering:?}"
+            );
+        }
+    }
+}
+
+const WINDOW_BUTTON_GROUPS: [&str; 3] =
+    ["window-controls", "caption-corner", "caption-corner-plate"];
+
+#[gpui::test]
+fn linux_window_buttons_never_sit_on_a_side_panel_or_dock_rail(cx: &mut TestAppContext) {
+    use ardia_state::docks::DockEdge;
+    let _linux = DrawnAsLinux::on();
+    let _clock = super::support::SteppedClock::start();
+    let browser = Browser::open(cx);
+    browser.new_tab(cx, "https://example.com/");
+    with_a_native_page(&browser);
+    let covers: [(&str, bool, &[DockEdge]); 5] = [
+        ("side panel", true, &[]),
+        ("left rail", false, &[DockEdge::Left]),
+        ("right rail", false, &[DockEdge::Right]),
+        ("top rail", false, &[DockEdge::Top]),
+        (
+            "side panel and every rail",
+            true,
+            &[
+                DockEdge::Left,
+                DockEdge::Right,
+                DockEdge::Top,
+                DockEdge::Bottom,
+            ],
+        ),
+    ];
+    for (cover, side_panel, edges) in covers {
+        if side_panel {
+            browser.host.set_side_panel(
+                browser.window.clone(),
+                Some(crate::host_data::SidePanelView {
+                    extension_id: "a".into(),
+                    title: "Alpha".into(),
+                    icon: None,
+                    view: None,
+                    opened: 0,
+                }),
+            );
+        }
+        let rails: Vec<_> = edges
+            .iter()
+            .map(|edge| {
+                super::interactive_motion::open_dock(&browser, *edge, edge.as_str(), 220.0, cx)
+            })
+            .collect();
+        for _ in 0..4 {
+            crate::sidebar::motion_clock::advance(std::time::Duration::from_millis(400));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(400));
+            browser.redraw(cx);
+        }
+        if side_panel {
+            browser.drawn(cx, "extension-side-panel");
+        }
+        for edge in edges.iter() {
+            assert!(
+                browser
+                    .view(cx, |view| view.layout)
+                    .is_some_and(|layout| layout.card != layout.unreserved_card),
+                "{cover}: the {} rail takes room from the card",
+                edge.as_str()
+            );
+        }
+        for (desktop, layout) in [DESKTOP_LAYOUTS[1], DESKTOP_LAYOUTS[2]] {
+            let _desktop = desktop_layout(layout);
+            for style in ["native", "trafficLights", "hidden"] {
+                set(&browser, cx, "windowButtons", style);
+                for (tabs, address) in [
+                    ("sidebar", "sidebar"),
+                    ("sidebar", "toolbar"),
+                    ("top", "toolbar"),
+                ] {
+                    set(&browser, cx, "tabLayout", tabs);
+                    set(&browser, cx, "addressBar", address);
+                    for side in ["left", "right"] {
+                        set(&browser, cx, "sidebarSide", side);
+                        for width in [1500.0, 820.0] {
+                            cx.simulate_window_resize(
+                                browser.handle.into(),
+                                gpui::size(gpui::px(width), gpui::px(900.0)),
+                            );
+                            for (hidden, dock) in (0..=10)
+                                .rev()
+                                .map(|step| step as f32 / 10.0)
+                                .map(|dock| (dock < 1.0, dock))
+                                .chain(
+                                    (0..=10)
+                                        .map(|step| step as f32 / 10.0)
+                                        .map(|dock| (dock <= 0.0, dock)),
+                                )
+                            {
+                                dock_sidebar_at(&browser, cx, hidden, dock);
+                                let case = format!(
+                                    "{cover}, {desktop}, {style}, {tabs} tabs, address in the \
+                                     {address}, sidebar on the {side}, {width} wide, sidebar \
+                                     hidden {hidden} at dock {dock}"
+                                );
+                                assert_off_panels_and_rails(&browser, cx, &case);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        browser.host.set_side_panel(browser.window.clone(), None);
+        for rail in rails {
+            cx.update(|cx| rail.dispose(cx));
+        }
+        browser.redraw(cx);
+    }
+}
+
 #[gpui::test]
 fn linux_window_buttons_leave_the_page_with_an_auto_hiding_toolbar(cx: &mut TestAppContext) {
     use crate::content::auto_hide::{GLIDE, PEEK_DELAY, UNPEEK_DELAY, with_motion};
@@ -2095,6 +2274,7 @@ fn linux_window_buttons_leave_the_page_with_an_auto_hiding_toolbar(cx: &mut Test
                             title: "Alpha".into(),
                             icon: None,
                             view: None,
+                            opened: 0,
                         }),
                     );
                     browser.redraw(cx);
@@ -2267,4 +2447,85 @@ fn strip_peek_keeps_the_buttons(
     }
     crate::sidebar::tab_strip::reset_peek(&browser.window);
     browser.redraw(cx);
+}
+
+#[gpui::test]
+fn hidden_top_strip_peek_starts_the_tabs_after_the_buttons_it_draws(cx: &mut TestAppContext) {
+    use crate::sidebar::motion_clock;
+    use gpui::WindowButton as B;
+    let lead: &[B] = &[B::Close, B::Minimize, B::Maximize];
+    let cases: [(Platform, Option<ButtonSides>); 4] = [
+        (Platform::Mac, None),
+        (Platform::Windows, None),
+        (Platform::Linux, None),
+        (Platform::Linux, Some((lead, &[]))),
+    ];
+    for (platform, desktop) in cases {
+        let _drawn = super::support::DrawnPlatform::on(cx, platform);
+        let _desktop = desktop.map(|(left, right)| DesktopLayout::of(left, right));
+        let browser = Browser::open(cx);
+        let first = browser.view(cx, |view| view.state.windows[0].tab_ids[0].clone());
+        let first_tab: &'static str = Box::leak(format!("strip-tab:{first}").into_boxed_str());
+        browser.new_tab(cx, "https://example.com/");
+        set(&browser, cx, "tabLayout", "top");
+        browser.update(cx, |view, window, cx| {
+            view.handle(crate::msg::Msg::command("toggleSidebar"), window, cx);
+            view.snap_dock(0.0);
+        });
+        motion_clock::step_by_hand();
+        crate::sidebar::tab_strip::with_peek(&browser.window, |peek| {
+            peek.out = true;
+            peek.from = 0.0;
+            peek.leave_at = None;
+            peek.moved_at = Some(motion_clock::now());
+        });
+        motion_clock::advance(std::time::Duration::from_millis(400));
+        browser.redraw(cx);
+        let case = format!("{platform:?} {desktop:?}, top strip peek");
+        let strip = browser.drawn(cx, "strip-peek");
+        let tab = browser.drawn(cx, first_tab);
+        let scale = crate::scale::current();
+        let points = |x: Pixels| f32::from(x) / scale;
+        if platform == Platform::Mac {
+            assert!(
+                points(tab.left()) >= 86.0,
+                "{case}: the tabs clear the native traffic lights {tab:?}"
+            );
+            motion_clock::run_freely();
+            continue;
+        }
+        let in_strip: Vec<(&str, Bounds<Pixels>)> = [
+            "app-menu",
+            "caption-minimize",
+            "caption-maximize",
+            "caption-close",
+        ]
+        .into_iter()
+        .filter_map(|selector| {
+            browser
+                .bounds(cx, selector)
+                .map(|bounds| (selector, bounds))
+        })
+        .filter(|(_, bounds)| strip.contains(&bounds.center()))
+        .collect();
+        for (selector, bounds) in &in_strip {
+            assert!(
+                !overlap(*bounds, tab),
+                "{case}: the first tab {tab:?} overlaps {selector} {bounds:?}"
+            );
+        }
+        let drawn: Vec<f32> = in_strip
+            .iter()
+            .filter(|(_, bounds)| bounds.left() < tab.left())
+            .map(|(_, bounds)| points(bounds.right()))
+            .collect();
+        let drawn_right = drawn.iter().copied().fold(points(strip.left()), f32::max);
+        let most = if drawn.is_empty() { 32.0 } else { 16.0 };
+        let gap = points(tab.left()) - drawn_right;
+        assert!(
+            (0.0..=most).contains(&gap),
+            "{case}: the first tab {tab:?} starts {gap}pt after the last button it follows, with no empty traffic-light slot"
+        );
+        motion_clock::run_freely();
+    }
 }

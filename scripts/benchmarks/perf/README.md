@@ -21,6 +21,19 @@ Read `vitals.md` for medians and paired changes relative to the first browser, a
 
 Scroll gaps use animation callbacks at the page's measured cadence. Command bar timing measures focus transfer plus two page frames. Unavailable metrics show a dash. The fixture records which local mock ad and analytics scripts executed with each browser's default blockers. Compare memory and wakeups on the same platform. Linux uses PSS and scheduler switches as a wakeups proxy. If sandboxing blocks PSS, the affected checkpoint uses VmRSS across browsers and rounds. Shared pages can then count more than once. Missing process memory excludes that snapshot from scoring. macOS uses physical footprint and rusage and can report billed power with `--power`.
 
+### Paired performance ratchet
+
+Run two builds on the same quiet 120 Hz host. The first browser is the control. The gate writes its verdict to `vitals.json` under `ratchet`. The second command replays the raw samples against the current policy.
+
+```sh
+node scripts/benchmarks/desktop/vitals.mjs --ratchet --rounds 6 --suite /path/to/Speedometer --browser ardia-control=/path/to/Control.app --browser ardia-next=/path/to/Candidate.app
+node scripts/benchmarks/perf-ratchet.mjs target/vitals/vitals.json
+```
+
+[The ceilings](../perf-ratchet.json) allow zero regression by default. They use Speedometer 3.1 score points lost, milliseconds added from a fresh process launch to its first visible window with a seeded profile, milliseconds added per tab switch, browser PID RSS growth at 20 tabs in decimal MB, extra idle wakeups/s across processes and percentage points of scroll frames dropped. Linux uses the Vitals scheduler-switch proxy. Dropped intervals are divided by delivered plus dropped intervals. The page cadence must measure within 2 Hz of 120 Hz to allow for timestamp rounding.
+
+Exit 1 means a paired 95% interval lies entirely beyond the permitted loss. Exit 0 includes noise and exact ties. Incomplete rounds, changed process sets during idle and missing counters invalidate the run with exit 2. PR tests compare the policy to the merge commit’s first parent. Raising a ceiling requires a fresh explanation under the same metric in `justifications`.
+
 ## Files
 
 Current desktop benchmarks live in `scripts/benchmarks/desktop/`. The table also documents retired React Native tools for reproducing historical results. Their source is in the legacy desktop snapshot.
@@ -50,7 +63,6 @@ Current desktop benchmarks live in `scripts/benchmarks/desktop/`. The table also
 | `render-bench.mjs` | render | Wasted renders per interaction, using React's profiling build (`js-bench.mjs bundle <dir> --profiling 1`). |
 | `census.mjs` | render | Per action of each journey (Cmd-T, keystroke, Cmd-L, tab switch, Enter, page load, hover): components rendered, wasted renders, hooks run, store subscriptions notified, selectors evaluated, native view updates, timers scheduled. Its results and fix list: [render-census.md](render-census.md). |
 | `micro-bench.mjs` | Node | Store-side work that grows with a profile (sidebar entries, group names, omnibox) in Node. No app needed. Its `counts` and `instr` cases feed the ratchet. |
-| `suggest-instr.mjs`, `suggest-hermes.mjs`, `bar-actions.json` | Node, Hermes | One command-bar keystroke on the seed profile (typing `github.com/net` and `react native perf`: site check, the bar's 46 actions, suggestions). `micro-bench.mjs suggest-keys` prints ops and time per key (`SUGGEST_BEFORE=1` runs the code as it was before the J2 hill-climb: the frozen spec `packages/core/src/suggest.reference.ts`); `suggest-instr.mjs` the instructions retired per round; `suggest-hermes.mjs` the same keys in the app's Hermes (the app's babel transform, the `hermes` CLI from Pods), per key, run under the perflab lock. `packages/core/src/suggest.property.test.ts` and `fuzzy.property.test.ts` hold the live code to the frozen spec on random profiles and typing sequences. |
 | `session-save-bench.mjs` | Node | One session save on a large session (1500 tabs, pins, folders, closed windows; `--tabs N`, `--runs N`, `--json`): JS time to build `session.json` and hand it to the document store after a title, address or settings change and a dropped pin. Run from `apps/browser` with `node --import ./src/test-loader.mjs scripts/perf/session-save-bench.mjs`. No app needed. |
 | `bookmark-move-bench.mjs` | Node | A Bookmarks page drag of a selection into another folder: CPU time of the store update and of the diff sent to Chrome, and how many ops it sends (`--each` and `--slice`/`--flat` time older code). No app needed. |
 | `ratchet.mjs`, `ratchet.json` | ratchet | Ceilings on counts that can only go down, and the commands that check, lower and rebuild them. |
@@ -823,8 +835,8 @@ Locally:
 In the field (sharing on only): `perf_gpui` once an hour with each span's and frame phase's count and p50/p95/p99/max
 in ms for that hour, `input_<window>_<scroll|momentum|magnify>_count`, `_late` and the five band counts
 (`_under_17ms`, `_17_33ms`, `_33_50ms`, `_50_100ms`, `_over_100ms`; counts only), and the old app's `main_stall_*` fields; `perf_omnibox` with the old fields (`samples`, `p50_ms`,
-`p95_ms`, `max_ms`); and `app_freeze` for a stall of 0.4 s or more (at most 5 a session) with `freeze_duration`,
-`freeze_ms`, `uptime` and `activity`, the name of what was running. Nothing from before sharing was turned on is sent.
+`p95_ms`, `max_ms`); and `app_freeze` for a stall of 0.4 s or more (at most 5 a session) with `freeze_ms`,
+`wait`, `cause`, `uptime` and `activity`, the name of what was running. Nothing from before sharing was turned on is sent.
 
 To build without it, turn off `ardia-profile`'s default `enabled` feature; every call then compiles to nothing.
 
@@ -958,16 +970,16 @@ thread); the JS-only job it merely ran beside (a session save, whose disk write 
 mostly a coincidence: the 0.2.48 rise came from the sign-in carry's whole-jar `Network.getAllCookies` reads (#2942), which
 run on the main thread right after the same tab changes that schedule a save.
 
-`app_freeze` (sharing on, and only for a freeze whose consent epoch at its start is still current): `freeze_thread`,
-`freeze_duration` (400ms_1s … over_30s), `freeze_ms`, `freeze_ongoing` (true on the report the watchdog sends while
+`app_freeze` (sharing on, and only for a freeze whose consent epoch at its start is still current): `freeze_ms`, `freeze_ongoing` (true on the report the watchdog sends while
 the main thread is still stuck 10 s in, persisted and flushed at once so a hang that is force quit still arrives on the
-next launch; at most 2 a session, apart from the 5 below; false on the report sent when a freeze ends, which a freeze
+next launch; at most 2 a session, apart from the 5 below; also true on the one the next launch sends for a freeze that was
+force quit after 2 s but before 10 s, whose `freeze_ms` is about 2,000 and means "at least"; false on the report sent when a freeze ends, which a freeze
 that was reported live still sends if it does end, so count `freeze_ongoing` = false for finished freezes, as the
 dashboard's freeze count, freeze length and daily freezes do; its Freezes card keeps both, to show where a hang that
 never ended was stuck), `input_wait_ms`, `gc_ms`, `gc_count`, `heap_mb_floor`,
 `activity`, `js_activity` (main-thread freezes: the JS-only job alongside), `tabs_floor`, `windows`, `sync_on`, `layout`, `action_in_flight` (the journeys' pending new tab, switch,
 navigation or launch), `memory_pressure`, `thermal`, `on_battery`, `uptime`, `signature` (`sig_` and the FNV-1a, in hex, of the top three frames
-from our own images), `samples`, `freeze_frames`/`freeze_images` in the crash reports' shape, and `freeze_system_cache` (the
+from our own images), `samples`, `leaf_samples`, `wait`, `cause`, `main_cpu_pct`, `machine_cpu_pct`, `page_ins`, `freeze_frames`, `freeze_late_frames` and `freeze_images` (`.agents/guides/symbolication.md`), and `freeze_system_cache` (the
 dyld shared cache UUID that `system` frames are offsets into, from its base, or null without a system frame). At most 5 a session and
 20 a UTC day, one per signature a day, counted in `freeze-sends.json` (the day, its send count and its signatures; apart from the 20-slot local ring, which wraps). The dashboard's Performance › Freezes card
 ranks signatures over 7 days by people affected, then total time frozen.

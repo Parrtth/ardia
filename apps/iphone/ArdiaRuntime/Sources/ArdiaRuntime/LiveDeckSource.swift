@@ -11,6 +11,7 @@ public final class LiveDeckSource: DeckSource {
 
   @ObservationIgnored private let runtime: CoreRuntime
   @ObservationIgnored private weak var model: AppModel?
+  @ObservationIgnored private let tabsInUse: () -> Set<String>
   @ObservationIgnored private let wallClockMs: () -> Int64
   @ObservationIgnored private var cached: Cache?
   @ObservationIgnored private var hosts: [String: String] = [:]
@@ -20,9 +21,12 @@ public final class LiveDeckSource: DeckSource {
   public var devices: [String] = []
   public var spaceLooks: [String: SpaceLook] = [:]
 
-  public init(runtime: CoreRuntime, model: AppModel, wallClockMs: @escaping () -> Int64 = { Date().unixMilliseconds }) {
+  public init(
+    runtime: CoreRuntime, model: AppModel, tabsInUse: @escaping () -> Set<String>, wallClockMs: @escaping () -> Int64 = { Date().unixMilliseconds }
+  ) {
     self.runtime = runtime
     self.model = model
+    self.tabsInUse = tabsInUse
     self.wallClockMs = wallClockMs
   }
 
@@ -122,7 +126,7 @@ public final class LiveDeckSource: DeckSource {
     for change in changes {
       guard revision < .max, change.revision == revision + 1, change.opened == nil, change.reopenedIds.isEmpty,
         change.endedPageIds.isEmpty, change.removedIds.isEmpty, !change.clearArchived, !change.upserted.isEmpty,
-        change.selectedId == snapshot.selectedId
+        change.selectedId == snapshot.selectedId, change.spaces == nil
       else { return nil }
       for tab in change.upserted {
         guard tab.archivedAtMs == nil, let index = order.firstIndex(where: { $0.id == tab.id }) else { return nil }
@@ -169,9 +173,11 @@ public final class LiveDeckSource: DeckSource {
     }
     let snapshot = DeckSnapshot(
       tabs: ordered,
+      stack: deck.stack,
       selectedId: deck.selectedId,
       spaces: spaces,
       currentSpaceId: current,
+      defaultSpaceId: defaultId,
       canReopen: deck.canReopen,
       syncOn: syncOn,
       devices: devices,
@@ -195,6 +201,9 @@ public final class LiveDeckSource: DeckSource {
       guard model.tabs.tabs.contains(where: { $0.id == id }) else { return false }
       model.selectTab(id: id)
       return true
+    case .closeCurrent(let id, let next):
+      _ = run(.select(id: next))
+      return perform(.close(ids: [id]))
     case .close(let ids):
       let live = model.tabs.tabs.filter { ids.contains($0.id) }
       let privates = live.filter(\.isPrivate).map(\.id)
@@ -215,9 +224,12 @@ public final class LiveDeckSource: DeckSource {
     case .closeAllPrivate:
       return finish(run(.closeAllPrivate))
     case .reopenLastClosed:
-      return finish(run(.reopenLastClosed))
+      guard let change = try? runtime.applyMobile(.reopenLastClosed, nowMs: wallClockMs()) else { return false }
+      followSpace(of: change.selectedId ?? change.reopenedIds.last)
+      return finish(true)
     case .moveToSpace(let id, let spaceId):
-      let moved = run(.moveToSpace(id: id, spaceId: spaceId))
+      let ran = run(.moveToSpace(id: id, spaceId: spaceId))
+      let moved = ran && runtime.tabsSnapshot().tabs.contains { $0.id == id && !$0.isPrivate && $0.spaceId == spaceId }
       if moved { _ = changeGroups { try $0.removeTabs(tabIds: [id]) } }
       return finish(moved)
     case .move(let id, let before):
@@ -278,6 +290,15 @@ public final class LiveDeckSource: DeckSource {
     return true
   }
 
+  private func followSpace(of id: String?) {
+    let current = snapshot
+    guard let id, let tab = current.tabs.first(where: { $0.id == id }), !tab.isPrivate,
+      let space = current.spaces.first(where: { $0.id == tab.spaceId }), space.id != current.currentSpaceId
+    else { return }
+    currentSpaceId = space.id
+    model?.syncedLook = space.look
+  }
+
   private func run(_ action: TabAction) -> Bool {
     do {
       try runtime.applyMobile(action, nowMs: wallClockMs())
@@ -315,12 +336,13 @@ public final class LiveDeckSource: DeckSource {
   }
 
   public func duplicateTabIDs() -> [String] {
-    runtime.client?.tabs.duplicateTabIds() ?? []
+    runtime.client?.tabs.duplicateTabIds(inUse: Array(tabsInUse())) ?? []
   }
 
   public func closeDuplicates() -> [String] {
     let now = wallClockMs()
-    guard let change = try? runtime.changeTabs({ try $0.tabs.closeDuplicateTabs(nowMs: now) }) else { return [] }
+    let inUse = Array(tabsInUse())
+    guard let change = try? runtime.changeTabs({ try $0.tabs.closeDuplicateTabs(inUse: inUse, nowMs: now) }) else { return [] }
     _ = finish(true)
     return change.endedPageIds
   }

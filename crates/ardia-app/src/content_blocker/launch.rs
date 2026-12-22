@@ -5,7 +5,7 @@ use ardia_ui::host_data::HostTopics;
 
 use crate::coordinator::AppCoordinator;
 
-use super::{OP_SECONDS, bundled_version, unavailable};
+use super::{OP_SECONDS, unavailable};
 
 pub const LAUNCH_READ_FOR: Duration = Duration::from_secs(16);
 pub const LAUNCH_RECOVERY_FOR: Duration = Duration::from_secs(180);
@@ -95,7 +95,7 @@ impl AppCoordinator {
                     return;
                 };
                 drop(coordinator);
-                if read.await {
+                if super::bridge_read::launch_read_stops(read.await) {
                     return;
                 }
             }
@@ -109,15 +109,16 @@ impl AppCoordinator {
     }
 
     fn publish_launch_read_timed_out(&self) {
-        let Some(extension) = self.blocker_extension() else {
+        if self.blocker_extension().is_none() {
             return;
-        };
-        let version = bundled_version(Some(&extension));
+        }
         let published = {
             let mut bridge = self.bridge.lock();
             if bridge.blocker.view.is_none() {
-                bridge.blocker.view =
-                    Some(unavailable(version, "the launch read timed out".into()));
+                bridge.blocker.view = Some(unavailable(
+                    String::new(),
+                    "the launch read timed out".into(),
+                ));
                 true
             } else {
                 false
@@ -193,7 +194,10 @@ mod tests {
         *now.lock() = started + LAUNCH_RECOVERY_FOR + Duration::from_secs(1);
         drop(refreshing);
 
-        assert!(futures::executor::block_on(recovery));
+        assert_eq!(
+            futures::executor::block_on(recovery),
+            super::super::bridge_read::ReadEnd::Answered
+        );
         assert_eq!(app.content_blocker_view(), Some(refreshed));
     }
 }

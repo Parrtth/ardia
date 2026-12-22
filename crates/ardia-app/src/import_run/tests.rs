@@ -67,7 +67,7 @@ fn encrypted_kinds_ask_to_unlock() {
     assert!(!needs_unlock(&chrome_plan(&["history"])));
 }
 
-pub(super) fn coordinator(
+pub(crate) fn coordinator(
     setup: impl FnOnce(&ardia_engine::MockBrowserEngine),
 ) -> Arc<AppCoordinator> {
     let store = Arc::new(crate::test_fixtures::fresh_store(
@@ -82,7 +82,7 @@ pub(super) fn coordinator(
     app
 }
 
-pub(super) fn apply(app: &AppCoordinator, plan: ImportPlan, read: Vec<ReadProfile>) -> u64 {
+pub(crate) fn apply(app: &AppCoordinator, plan: ImportPlan, read: Vec<ReadProfile>) -> u64 {
     let _serial = crate::telemetry::test_client::serial();
     apply_under(app, plan, read, ardia_telemetry::consent_now())
 }
@@ -1681,4 +1681,71 @@ fn a_firefox_profile_without_places_cookies_or_a_session_is_skipped_for_them() {
             assert_eq!(found, Some(true), "the default profile reads {kind}");
         }
     }
+}
+
+#[test]
+fn tabs_opened_while_bookmarks_are_imported_are_all_kept() {
+    let app = coordinator(|engine| {
+        engine.set_service_handler("ac_bookmarks_apply", |_, _| Ok(json!({ "skipped": 0 })));
+    });
+    let links: String = (0..4000)
+        .map(|i| format!("<DT><A HREF=\"https://b{i}.example/\">B{i}</A>"))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bookmarks.html");
+    std::fs::write(
+        &file,
+        format!("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>{links}</DL><p>"),
+    )
+    .unwrap();
+    let tree = read_source(&ImportSource::BookmarksFile { path: file }).unwrap();
+    let profile = app.store().snapshot().last_active_profile();
+    let window = app
+        .dispatch_action(ardia_state::Action::OpenWindow {
+            kind: ardia_state::windows::WindowKind::Main,
+            profile: Some(profile.clone()),
+            url: None,
+            frame: None,
+        })
+        .unwrap()
+        .window
+        .unwrap();
+    let store = app.store().clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&done);
+    let (first, opening) = std::sync::mpsc::channel();
+    let opener = std::thread::spawn(move || {
+        let mut opened = Vec::new();
+        while !stop.load(Ordering::SeqCst) {
+            let tab = store
+                .dispatch(ardia_state::Action::NewTab {
+                    window: window.clone(),
+                    tab: ardia_state::actions::NewTab {
+                        url: Some(format!("https://t{}.example/", opened.len())),
+                        background: true,
+                        ..Default::default()
+                    },
+                })
+                .unwrap()
+                .tab
+                .unwrap();
+            opened.push(tab);
+            let _ = first.send(());
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        opened
+    });
+    opening.recv().unwrap();
+    let imported = app.merge_import(&profile, "Chrome", &tree);
+    done.store(true, Ordering::SeqCst);
+    let opened = opener.join().unwrap();
+    assert_eq!(imported, Some(4000));
+    let state = app.store().snapshot();
+    let lost = opened
+        .iter()
+        .filter(|tab| !state.tabs.contains_key(*tab))
+        .count();
+    assert_eq!(lost, 0, "of {} tabs opened meanwhile", opened.len());
+    let kept = &state.bookmarks[&state.engine_profile(&profile)];
+    assert!(kept.find_url("https://b3999.example/").is_some());
 }

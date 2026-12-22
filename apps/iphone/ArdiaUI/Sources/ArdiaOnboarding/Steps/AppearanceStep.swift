@@ -127,7 +127,7 @@ private struct AppearancePhonePreview: View {
     ZStack(alignment: .bottom) {
       VStack(alignment: .leading, spacing: Spacing.small) {
         HStack(spacing: Spacing.tight) {
-          Favicon(image: nil, pageURL: "https://ardia.dev", size: 20)
+          Favicon(image: nil, pageURL: "https://ardia.dev", isPrivate: false, size: 20)
           Text(verbatim: "Ardia")
             .textRole(.label)
             .foregroundStyle(ink)
@@ -161,7 +161,7 @@ private struct AppearancePhonePreview: View {
       .background(page)
 
       GlassEffectContainer(spacing: GlassTokens.barMergeSpacing) {
-        HStack(spacing: Spacing.tight) {
+        HStack(spacing: Spacing.small) {
           barSurface(Circle(), barGlass: barGlass) {
             Image(systemName: "chevron.left")
               .textRole(.supporting)
@@ -171,7 +171,7 @@ private struct AppearancePhonePreview: View {
           }
           barSurface(Capsule(), barGlass: barGlass) {
             HStack(spacing: Spacing.tight) {
-              Favicon(image: nil, pageURL: "https://ardia.dev", size: 16)
+              Favicon(image: nil, pageURL: "https://ardia.dev", isPrivate: false, size: 16)
               Text(verbatim: "ardia.dev")
                 .textRole(.supporting)
                 .fontWeight(.medium)

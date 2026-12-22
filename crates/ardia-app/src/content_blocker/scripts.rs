@@ -45,11 +45,20 @@ const withDeadline = (promise, what) => new Promise((resolve, reject) => {
   promise.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
 });
 const ready = () => new Promise((resolve, reject) => {
+  let settled = false;
+  let watched = null;
+  const settle = (finish) => (value) => { if (!settled) { settled = true; finish(value); } };
+  const done = settle(resolve);
+  const fail = settle(reject);
   const look = () => {
+    if (settled) return;
     const ublock = chrome.extension.getBackgroundPage()?.µBlock;
-    if (ublock?.isReadyPromise) return ublock.isReadyPromise.then(resolve, (e) => ublock.readyToFilter ? resolve() : reject(e));
-    if (ublock?.readyToFilter) return resolve();
-    if (left() === 0) return reject(new Error('uBlock Origin never started'));
+    if (ublock?.readyToFilter) return done();
+    if (ublock?.isReadyPromise && ublock.isReadyPromise !== watched) {
+      watched = ublock.isReadyPromise;
+      watched.then(done, (e) => ublock.readyToFilter ? done() : fail(e));
+    }
+    if (left() === 0) return fail(new Error('uBlock Origin never started'));
     setTimeout(look, 10);
   };
   look();
@@ -159,7 +168,9 @@ pub const STATE: &str = r#"Promise.all([lists(), trusted(), fetch('/assets/asset
   const langs = new Set([chrome.i18n.getUILanguage(), ...(navigator.languages || [])].map((x) => (/^[a-z]+/.exec(x) || [])[0]).filter(Boolean));
   const forLanguages = (lang) => typeof lang === 'string' && lang.split(/\s+/).some((x) => langs.has(x));
   const onByDefault = (id) => !!assets[id] && (assets[id].off !== true || forLanguages(assets[id].lang));
+  const {version_name: versionName, version} = chrome.runtime.getManifest();
   return {
+    version: versionName || version,
     lists: Object.entries(l.available)
       .filter(([id, list]) => list && list.content === 'filters' && list.group !== 'user')
       .map(([id, list]) => ({id, title: list.title || id, group: list.group || '', enabled: list.off !== true,
@@ -488,7 +499,7 @@ mod tests {
         assert!(wrapped.contains("(null)), 'the call'"));
         assert!(wrapped.contains("let loadingClient = null;"));
         assert!(wrapped.contains("self.vAPI.messaging.shuttingDown"));
-        assert!(wrapped.contains("ublock.readyToFilter ? resolve() : reject(e)"));
+        assert!(wrapped.contains("if (ublock?.readyToFilter) return done();"));
         assert!(!wrapped.contains('%'));
         assert!(with_hiding_rules(READ_HIDDEN).starts_with("(() => { const hidingRule"));
     }

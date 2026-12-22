@@ -2,7 +2,9 @@ pub mod choice;
 pub mod client;
 pub mod consent;
 pub mod context;
-pub mod counted;
+pub use context::runtime::counted;
+#[path = "counted.rs"]
+mod counted_shared;
 pub mod counts;
 pub mod crash;
 pub mod daily;
@@ -123,7 +125,9 @@ fn launch_events_later(
     let scope = scope::Carried::here();
     let spawned = std::thread::Builder::new()
         .name("ardia-telemetry-launch".into())
-        .spawn(move || scope.run(|| run(&queued)));
+        .spawn(ardia_platform::scheduling::background(move || {
+            scope.run(|| run(&queued))
+        }));
     if spawned.is_err() {
         run(&job);
     }

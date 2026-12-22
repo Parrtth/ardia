@@ -15,6 +15,11 @@ export test_lab_dir repo_root lab_root lab_remote_root linux_vm linux_vm_key lin
 die() { echo "error: $*" >&2; exit 1; }
 note() { echo "==> $*" >&2; }
 
+ask_build_gate() {
+  local gate="$HOME/.config/ardia/build-gate"
+  [ ! -x "$gate" ] || "$gate" vm "$$" "$1" || exit 75
+}
+
 lab_host() {
   local host="${1:-${ARDIA_LAB_HOST:-}}"
   case "$host" in
@@ -87,6 +92,7 @@ except BlockingIOError:
     fcntl.flock(fd, fcntl.LOCK_EX)
     signal.alarm(0)
 os.set_inheritable(fd, True)
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 os.execvp(command[0], command)
 ' "$lock" "$@"
 }

@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import YAML from "yaml";
+import { requirePackage } from "../lib/packages.cjs";
+
+const YAML = requirePackage("yaml");
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const CONFIG = ".config/nextest.toml";
@@ -103,8 +105,19 @@ function triggersOn(workflow, job, path) {
   if (filter) {
     const filters = YAML.parse(filter.with.filters);
     for (const [, output] of `${job.if ?? ""}`.matchAll(/needs\.changes\.outputs\.(\w+)/g)) {
-      for (const [, key] of `${changes.outputs[output]}`.matchAll(/steps\.filter\.outputs\.(\w+)/g)) {
-        if (!filters[key].includes(path)) missing.push(`changes filter ${key}`);
+      const expr = `${changes.outputs[output] ?? ""}`.replace(/^\$\{\{\s*|\s*\}\}$/g, "");
+      const disjunctiveKeys = expr
+        .split("||")
+        .map((clause) => clause.trim().match(/^steps\.filter\.outputs\.(\w+)\s*==\s*'true'$/)?.[1])
+        .filter(Boolean);
+      if (disjunctiveKeys.length) {
+        if (!disjunctiveKeys.some((key) => filters[key]?.includes(path))) {
+          missing.push(`changes filter ${disjunctiveKeys.join(" or ")}`);
+        }
+        continue;
+      }
+      for (const [, key] of expr.matchAll(/steps\.filter\.outputs\.(\w+)/g)) {
+        if (!filters[key]?.includes(path)) missing.push(`changes filter ${key}`);
       }
     }
   }
@@ -169,4 +182,96 @@ test("the profile parser accepts nextest durations and refuses a profile without
   assert.throws(() => ciProfile('[profile.ci]\nslow-timeout = "60s"\nglobal-timeout = "10m"\n'), /terminate-after/);
   assert.throws(() => ciProfile('[profile.ci]\nslow-timeout = { period = "60s", terminate-after = 5 }\n'), /global-timeout/);
   assert.throws(() => ciProfile('[profile.ci]\n[profile.ci.junit]\nslow-timeout = { period = "60s", terminate-after = 5 }\n'), /slow-timeout/);
+});
+
+test("triggersOn accepts any ungated disjunctive paths-filter branch and rejects gated or missing ones", () => {
+  const makeWorkflow = (outputExpr, filters) => ({
+    on: { pull_request: { paths: [CONFIG] } },
+    jobs: {
+      changes: {
+        outputs: { rust: outputExpr },
+        steps: [{ uses: "dorny/paths-filter@abc", with: { filters: YAML.stringify(filters) } }],
+      },
+    },
+  });
+  const job = { if: "needs.changes.outputs.rust == 'true'" };
+  assert.deepEqual(
+    triggersOn(
+      makeWorkflow("${{ steps.filter.outcome != 'success' || steps.filter.outputs.rust == 'true' || steps.filter.outputs.rust_checks_only == 'true' }}", {
+        rust: ["crates/**"],
+        rust_checks_only: [CONFIG],
+      }),
+      job,
+      CONFIG,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    triggersOn(
+      makeWorkflow("${{ steps.filter.outputs.rust == 'true' || steps.filter.outputs.rust_checks_only == 'true' }}", {
+        rust: ["crates/**"],
+        rust_checks_only: ["other.toml"],
+      }),
+      job,
+      CONFIG,
+    ),
+    ["changes filter rust or rust_checks_only"],
+  );
+  assert.deepEqual(
+    triggersOn(
+      makeWorkflow("${{ steps.filter.outputs.rust == 'true' && steps.filter.outputs.rust_checks_only == 'true' }}", {
+        rust: ["crates/**"],
+        rust_checks_only: [CONFIG],
+      }),
+      job,
+      CONFIG,
+    ),
+    ["changes filter rust"],
+  );
+});
+
+test("rust.yml disables dev and test debuginfo and incremental bloat and prunes transient artifacts before saving core-rs target caches", () => {
+  const workflow = YAML.parse(read(".github/workflows/rust.yml"));
+  assert.equal(workflow.env?.CARGO_INCREMENTAL, "0");
+  assert.equal(workflow.env?.CARGO_PROFILE_DEV_DEBUG, "0");
+  assert.equal(workflow.env?.CARGO_PROFILE_TEST_DEBUG, "0");
+  for (const id of ["core-linux", "core-linux-exports", "core-macos", "core-windows"]) {
+    const step = workflow.jobs[id].steps.find((item) => item.name === "Record cached source timestamps");
+    assert.ok(step?.run, `${id} records source timestamps before cache save`);
+    assert.match(step.run, /rm -rf packages\/core-rs\/target\/debug\/incremental/, `${id} prunes incremental dirs`);
+    assert.match(step.run, /packages\/core-rs\/target\/doc/, `${id} prunes doc dirs`);
+    const save = workflow.jobs[id].steps.find((item) => item.uses?.startsWith("actions/cache/save@") && item.with?.path?.includes("packages/core-rs/target"));
+    assert.ok(save, `${id} saves packages/core-rs/target`);
+    const restore = workflow.jobs[id].steps.find((item) => item.uses?.startsWith("actions/cache/restore@") && item.with?.path?.includes("packages/core-rs/target"));
+    assert.match(restore.with.key, /-v3-/, `${id} restores bumped v3 target cache`);
+    assert.match(save.with.key, /-v3-|cache-primary-key/, `${id} saves bumped v3 target cache`);
+    if (id === "core-windows") {
+      assert.match(step.run, /-name '\*\.pdb'/, "core-windows prunes pdb sidecars before cache save");
+      assert.match(step.run, /-name '\*\.ilk'/, "core-windows prunes ilk sidecars before cache save");
+      assert.match(step.run, /-name '\*\.exp'/, "core-windows prunes exp sidecars before cache save");
+      assert.match(step.run, /-delete\b/, "core-windows deletes matched sidecars before cache save");
+    }
+  }
+});
+
+test("rust.yml checks the Windows workspace without linking unused test binaries and keeps core-macos focused on Apple/Swift", () => {
+  const { jobs } = YAML.parse(read(".github/workflows/rust.yml"));
+  const winRun = jobs["core-windows"].steps.find((item) => item.name === "Test and release static libraries")?.run ?? "";
+  assert.match(winRun, /cargo check --locked --workspace --all-targets --all-features/);
+  assert.doesNotMatch(winRun, /cargo nextest run[^\n]*--no-run/);
+  assert.match(winRun, /cargo nextest run --locked --all-features -p ardia-shell-migration -p ardia-update-verify --config-file \.\.\/\.\.\/\.config\/nextest\.toml --profile ci/);
+  assert.match(winRun, /cargo build --locked --release -p ardia-ffi -p ardia-update-ffi -p ardia-import-ffi(?:\s|$)/);
+  assert.doesNotMatch(winRun, /cargo build[^\n]*\bardia-apple-ffi\b/, "core-windows skips compiling the Apple-only static library in release mode");
+  for (const id of ["core-macos", "core-windows"]) {
+    const steps = jobs[id].steps;
+    const startIdx = steps.findIndex((item) => item.name === "Start Toolchain");
+    const cacheIdx = steps.findIndex((item) => item.id === "cache");
+    const joinIdx = steps.findIndex((item) => item.name === "Toolchain");
+    assert.ok(startIdx >= 0 && startIdx < cacheIdx && cacheIdx < joinIdx, `${id} overlaps Rust toolchain setup with target cache restore`);
+  }
+  const macSteps = jobs["core-macos"].steps;
+  assert.equal(macSteps.some((item) => item.uses?.startsWith("actions/setup-node@")), false, "core-macos does not need Node once hostile inputs run on Linux");
+  const buildStep = macSteps.find((item) => item.run?.includes("ardia-apple-ffi"));
+  assert.ok(buildStep, "core-macos builds ardia-apple-ffi");
+  assert.doesNotMatch(buildStep.run, /\bardia-import-ffi\b/, "core-macos skips ardia-import-ffi now that Rust C-ABI import checks run on Linux");
 });

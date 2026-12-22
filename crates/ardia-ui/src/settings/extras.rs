@@ -1,8 +1,9 @@
 use crate::primitives::tokens::typography::TextRole;
 mod programs;
+mod removal;
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ardia_state::model::TabPin;
 use ardia_state::omnibox::url::host_of;
@@ -38,7 +39,7 @@ pub const CONTROL_PLUGIN: &str = "cli";
 pub const NO_ACCESS_SYMBOL: &str = "checkmark.shield";
 pub const NO_ACCESS_LINE: &str = "No special access: it only keeps its own data";
 pub const UNSAVED: &str = "plugins.json couldn't be saved. Try again.";
-pub const COPIED_FOR: Duration = Duration::from_millis(2000);
+pub use ardia_theme::motion::COPY_FEEDBACK as COPIED_FOR;
 pub const SETUP_FIELD_WIDTH: f32 = 170.0;
 pub const MANAGER_POPUP_WIDTH: f32 = 210.0;
 pub const PLUGIN_ICON: f32 = 14.0;
@@ -219,7 +220,7 @@ pub fn pinned_hosts(state: &BrowserState, window: &WindowId) -> Vec<String> {
         .filter(|t| {
             t.profile_id == w.profile_id && (t.pin.is_some() || grouped.contains(&t.id.as_str()))
         })
-        .map(|t| host_of(t.pinned_url.as_deref().unwrap_or(&t.url)))
+        .map(|t| host_of(t.pin_home()))
         .filter(|h| !h.is_empty())
         .collect()
 }
@@ -1739,10 +1740,15 @@ pub fn password_app_needs_pairing() -> bool {
     )
 }
 
+#[path = "extras/pairing_probe.rs"]
+pub(super) mod pairing_probe;
+
 pub fn pairing_rows(view: &SettingsWindowView, extension_id: &str) -> Vec<AnyElement> {
     use crate::platform_copy::{PLATFORM, Platform};
     let p = view.look.p;
-    if !ONE_PASSWORD_EXTENSIONS.contains(&extension_id) || !password_app_needs_pairing() {
+    if !ONE_PASSWORD_EXTENSIONS.contains(&extension_id)
+        || !pairing_probe::cached_password_app_needs_pairing()
+    {
         return Vec::new();
     }
     let button = if PLATFORM == Platform::Linux {
@@ -1807,7 +1813,7 @@ pub fn run(
         "off" => view.host.turn_plugin_off(argument.to_owned()),
         "log" => view.host.plugin_command(argument, PluginCommand::ShowLog),
         "restart" => view.host.plugin_command(argument, PluginCommand::Restart),
-        "remove" => remove_plugin(view, argument.to_owned(), window, cx),
+        "remove" => removal::remove_plugin(view, argument.to_owned(), window, cx),
         "install" | "again" => install_official(view, argument.to_owned(), cx),
         "copy" => {
             cx.write_to_clipboard(ClipboardItem::new_string(argument.to_owned()));
@@ -1956,87 +1962,6 @@ pub fn turn_on_question(detail: &PluginDetail) -> crate::host::Confirmation {
         },
         confirm: "Turn On".to_owned(),
         destructive: false,
-    }
-}
-
-fn remove_plugin(
-    view: &mut SettingsWindowView,
-    name: String,
-    window: &mut Window,
-    cx: &mut Context<SettingsWindowView>,
-) {
-    let Some(detail) = view.host.plugin_detail(&name) else {
-        return;
-    };
-    let official = detail.official;
-    let title = detail.title.clone();
-    let consent = ardia_telemetry::counts::consent_in_scope();
-    view.extras.removal_notes.remove(&name);
-    let confirmed = view.host.plugin_removal_identity(&name);
-    let answer = view
-        .host
-        .confirm_attached(window, cx, removal_question(&detail));
-    cx.spawn(async move |this, cx| {
-        if !answer.await.unwrap_or(false) {
-            ardia_telemetry::counts::add_for(consent.as_ref(), "plugin_removals_cancelled", 1);
-            return;
-        }
-        let _ = this.update(cx, |view, cx| {
-            let removal = match &confirmed {
-                Some(confirmed) => {
-                    let removal = view.host.remove_confirmed_plugin(&name, confirmed);
-                    if removal.removed {
-                        ardia_telemetry::counts::add_for(consent.as_ref(), "plugin_removals", 1);
-                    }
-                    removal
-                }
-                None => {
-                    view.host.plugin_command(&name, PluginCommand::Remove);
-                    crate::plugins::model::PluginRemoval {
-                        removed: true,
-                        reason: None,
-                    }
-                }
-            };
-            if removal.removed {
-                view.leave_detail(cx);
-            }
-            match (official, removal.reason) {
-                (true, Some(reason)) => {
-                    view.extras.official_failures.insert(name.clone(), reason);
-                }
-                (true, None) => {
-                    view.extras.official_failures.remove(&name);
-                }
-                (false, Some(reason)) => {
-                    view.extras.removal_notes.insert(
-                        name.clone(),
-                        RemovalNote {
-                            removed: removal.removed,
-                            title,
-                            reason,
-                        },
-                    );
-                }
-                (false, None) => {}
-            }
-            cx.notify();
-        });
-    })
-    .detach();
-}
-
-pub fn removal_question(detail: &PluginDetail) -> crate::host::Confirmation {
-    crate::host::Confirmation {
-        title: format!("Remove {}?", detail.title),
-        message: if detail.official {
-            "Its download and its commands on your PATH are removed. Its data and secrets stay, so installing it again picks up where you left off.".to_owned()
-        } else {
-            "It's deleted from Ardia's plugins folder along with the access you gave it. Its data stays."
-                .to_owned()
-        },
-        confirm: "Remove".to_owned(),
-        destructive: true,
     }
 }
 

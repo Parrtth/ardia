@@ -1,4 +1,5 @@
 import ArdiaCoreKit
+import ArdiaDesign
 import ArdiaSettings
 import ArdiaShell
 import Foundation
@@ -182,7 +183,8 @@ public final class LiveSettings: SettingsServices {
   public var passwords: PasswordsState {
     PasswordsState(
       supported: true, enabled: vault.enabled, count: vault.count, offerToSave: vault.offerToSave, neverSaved: hooks.neverSavedCount(),
-      needsPasscode: vault.needsPasscode, lockUnavailable: false, saveFailed: vault.saveFailed, leftOnPhone: false)
+      needsPasscode: vault.needsPasscode || vault.keyProblem == .passcodeRequired, lockUnavailable: vault.keyProblem == .unavailable,
+      saveFailed: vault.saveFailed, leftOnPhone: false, needsPairing: vault.keyProblem == .keyLost)
   }
 
   private var selectedLists: [String] {
@@ -211,6 +213,13 @@ public final class LiveSettings: SettingsServices {
     if lists.downloading.contains(id) { return .updating }
     if let failure = lists.failures[id] { return .failed(failure.message) }
     return .ready
+  }
+
+  func prepareRuleInputs() async -> [CoreFilterList] {
+    guard await runtime.openedClient() != nil else { return [] }
+    if keys.isEmpty { reload() }
+    await customLists.load()
+    return ruleInputs
   }
 
   var ruleInputs: [CoreFilterList] {
@@ -433,6 +442,7 @@ public final class LiveSettings: SettingsServices {
     if !types.isEmpty {
       await WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: since ?? .distantPast)
     }
+    if choice.cache { ok = await FaviconLoader.shared.forget() && ok }
     return ok
   }
 }

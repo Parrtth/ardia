@@ -29,7 +29,10 @@ use objc2_web_kit::{
 };
 
 use super::first_load::{
-    FirstLoad, FirstLoadOutcome, FirstLoadSlot, FirstLoadTarget, SavedHistory, begin_first_load,
+    FirstLoad, FirstLoadOutcome, FirstLoadSlot, FirstLoadTarget, OwnNavigations, PageHold,
+    PageNavigationTarget, SavedHistory, Step, StepTarget, begin_first_load, begin_navigation,
+    begin_page_navigation, begin_step, begin_worker_load, parks_until_adopted,
+    proceed_still_warning, same_request, waits_for_rules,
 };
 use super::{
     Disposition, Evaluated, FIND_MAX_COUNT, FRAUD_WARNINGS, HIDE_PASSKEYS, PAGE_SCRIPT, PageNote,
@@ -49,8 +52,8 @@ pub(super) mod presentation {
     pub use super::paint::PaintMark;
     pub use super::{
         DIALOG_FIELD_TAG, DIALOG_FIRST_BUTTON, any_web, current_url, drain_on_exit,
-        hold_worker_window, owner_of, page_frame, page_under_press, set_host_zoom, show_unpainted,
-        store_for, web_of,
+        hold_worker_window, load_worker_window, owner_of, page_frame, page_under_press,
+        set_host_zoom, show_unpainted, store_for, web_of,
     };
     #[cfg(any(test, feature = "test-hooks"))]
     pub use super::{
@@ -62,19 +65,23 @@ mod commands;
 mod configuration;
 mod delegate;
 mod fullscreen;
+mod gate;
 mod lifecycle;
 mod navigation;
 #[cfg(test)]
 mod tests;
 mod webview;
+mod worker;
 
 pub use commands::*;
 pub use configuration::*;
 use delegate::PageDelegate;
 pub use fullscreen::*;
+use gate::*;
 pub use lifecycle::*;
 pub use navigation::*;
 pub use webview::*;
+pub use worker::*;
 
 const WATCHED: [&str; 9] = [
     "hasOnlySecureContent",
@@ -116,6 +123,8 @@ pub struct Ivars {
     sampled_tint_counted: Cell<bool>,
     error_document: Cell<bool>,
     first_load: FirstLoadSlot,
+    own_navigations: RefCell<OwnNavigations<Retained<WKNavigation>>>,
+    own_requests: RefCell<OwnNavigations<String>>,
 }
 
 type DecisionHandler = RcBlock<dyn Fn(WKNavigationActionPolicy, NonNull<WKWebpagePreferences>)>;
@@ -171,6 +180,8 @@ impl Ivars {
             sampled_tint_counted: Cell::new(false),
             error_document: Cell::new(false),
             first_load: FirstLoadSlot::default(),
+            own_navigations: RefCell::new(OwnNavigations::default()),
+            own_requests: RefCell::new(OwnNavigations::default()),
         }
     }
 }
@@ -384,7 +395,7 @@ impl PageDelegate {
             .map(|s| s.to_string())
             .unwrap_or_default();
         let scheme = url.scheme().map(|s| s.to_string()).unwrap_or_default();
-        if page_action(self, _web, action, &text) {
+        if page_action(self, action, &text) {
             return WKNavigationActionPolicy::Cancel;
         }
         let target = unsafe { action.targetFrame() };
@@ -418,6 +429,9 @@ impl PageDelegate {
             }
         }
         if main {
+            if let Some(policy) = restricted_port_policy(self, _web, &text) {
+                return policy;
+            }
             let exempt = crate::content_rules::configure(preferences, &text);
             if !strict_decision(self, _web, action, &text, exempt) {
                 return WKNavigationActionPolicy::Cancel;
@@ -586,3 +600,4 @@ pub fn held_count() -> usize {
 }
 
 include!("../../page_safety.rs");
+include!("../../page_restricted_port.rs");

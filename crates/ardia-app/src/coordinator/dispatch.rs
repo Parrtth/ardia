@@ -6,6 +6,7 @@ use ardia_state::{ProfileId, TabId, WindowId};
 use ardia_ui::host_data::HostTopics;
 
 use super::{AppCoordinator, ContainerData, ShellEffect};
+use crate::idle_profiles::DeletedProfile;
 
 impl AppCoordinator {
     fn flush_frames_of(&self, tabs: &[TabId]) {
@@ -28,6 +29,7 @@ impl AppCoordinator {
 
     pub(crate) fn dispatch_quietly(&self, action: Action) -> Option<Outcome> {
         let name = action_name(&action);
+        self.show_held_windows_focused_by(&action);
         let closing = self.pages_closed_by(&action);
         let intent = match &action {
             Action::DeleteProfile { .. }
@@ -41,10 +43,11 @@ impl AppCoordinator {
             | Action::ShareProfileData { .. } => Intent::of(&action, self),
             _ => Intent::None,
         };
-        match self.store.dispatch(action) {
+        match self.dispatch_to_store(action) {
             Ok(outcome) => {
                 self.prune_reloads();
                 self.cancel_ended_downloads(&outcome);
+                self.remove_engine_downloads(&outcome);
                 self.retire_unloaded(&closing.unloaded);
                 self.follow_through(intent, &outcome);
                 Some(outcome)
@@ -56,8 +59,42 @@ impl AppCoordinator {
         }
     }
 
+    pub(crate) fn conditional_dispatcher(&self) -> ardia_ui::host::ConditionalDispatch {
+        let me = self.weak();
+        Box::new(move |action, commits| {
+            me.upgrade()
+                .is_some_and(|me| me.dispatch_quietly_if(action, commits).is_some())
+        })
+    }
+
+    pub(crate) fn dispatch_quietly_if(
+        &self,
+        action: Action,
+        commits: impl FnOnce(&ardia_state::BrowserState) -> bool,
+    ) -> Option<Outcome> {
+        let outcome = self.store.dispatch_if(action, commits).ok().flatten()?;
+        self.cancel_ended_downloads(&outcome);
+        self.remove_engine_downloads(&outcome);
+        Some(outcome)
+    }
+
     pub fn dispatch_action(&self, action: Action) -> Result<Outcome, ActionError> {
+        use ardia_profile::trace::flight::{ActionKind, EventKind, note};
+        let kind = match &action {
+            Action::NewTab { .. } => ActionKind::Open,
+            Action::ActivateTab { .. } | Action::SelectTabAt { .. } | Action::CycleTab { .. } => {
+                ActionKind::Select
+            }
+            Action::CloseTabs { .. } => ActionKind::Close,
+            Action::Navigate { .. } => ActionKind::Navigate,
+            Action::UpdatePage { .. } => ActionKind::Update,
+            Action::SwitchProfile { .. } => ActionKind::SwitchProfile,
+            Action::SetCommandBar { .. } => ActionKind::CommandBar,
+            _ => ActionKind::Other,
+        };
+        note(EventKind::Action, kind as u16, 0);
         self.note_close_request(&action);
+        self.show_held_windows_focused_by(&action);
         match &action {
             Action::SetPopover {
                 window,
@@ -67,7 +104,7 @@ impl AppCoordinator {
             _ => {}
         }
         if let Action::ActivateTab { tab } = &action
-            && self.hands_off_pin(tab)
+            && self.hands_off_pin(tab, None)
         {
             return Ok(Outcome::default());
         }
@@ -77,7 +114,7 @@ impl AppCoordinator {
             other => other,
         };
         let action = match self.gate_opening_action(action) {
-            crate::control_decide::Gated::Proceed(action) => action,
+            crate::control_decide::Gated::Proceed(action) => *action,
             crate::control_decide::Gated::Done(outcome) => return Ok(*outcome),
             crate::control_decide::Gated::Fail(err) => return Err(err),
         };
@@ -154,7 +191,7 @@ impl AppCoordinator {
             }),
             _ => None,
         };
-        let outcome = self.store.dispatch(action)?;
+        let outcome = self.dispatch_to_store(action)?;
         if let Some((from, at)) = click
             && let Some(shown) = self.store.snapshot().active_tab(from.window_id.as_str())
             && shown.id != from.id
@@ -176,6 +213,7 @@ impl AppCoordinator {
             self.clear_profile_failures(&profile);
         }
         self.cancel_ended_downloads(&outcome);
+        self.remove_engine_downloads(&outcome);
         for (field, by) in counted.into_iter().chain(outcome.counts.iter().copied()) {
             ardia_telemetry::counts::add(field, by);
         }
@@ -222,33 +260,16 @@ impl AppCoordinator {
                 }
             }
             Intent::DeleteProfile {
-                profile,
                 webkit_store,
-                folder,
-                engine_profile,
-                shared_engine,
-                shared_containers,
+                deleted,
             } => {
-                for container in shared_containers {
-                    self.delete_container_data(container);
-                }
-                self.advance_webkit_profile_binding_epoch(&profile);
+                let profile = &deleted.note.profile;
+                self.advance_webkit_profile_binding_epoch(profile);
                 self.forget_webkit_cookie_profile(&webkit_store);
-                self.forget_profile_binding(&profile);
-                if let Some(engine_profile) = engine_profile {
-                    self.bridge
-                        .lock()
-                        .lifecycle
-                        .profiles
-                        .orphaned
-                        .retain(|_, current| *current != engine_profile);
-                    self.delete_engine_profile(engine_profile);
-                    self.release_hidden_of_profile(engine_profile);
-                } else if let Some(shared_engine) = shared_engine {
-                    self.leave_to_idle_sweep(folder, shared_engine);
-                }
+                self.forget_profile_binding(profile);
+                self.delete_profile_once_saved(deleted);
             }
-            Intent::DeleteContainer(container) => self.delete_container_data(container),
+            Intent::DeleteContainer(container) => drop(self.delete_container_data(container)),
             Intent::ShareProfileData {
                 profile,
                 previous_key,
@@ -390,6 +411,7 @@ impl AppCoordinator {
         let Some(engine) = self.engine().filter(|engine| engine.is_started()) else {
             return false;
         };
+        self.announce_extension_window_closing(window, engine_window, engine.as_ref());
         self.bridge
             .lock()
             .closing_windows
@@ -412,12 +434,8 @@ enum Intent {
     NavigateIfMoved,
     Duplicate(TabId),
     DeleteProfile {
-        profile: ProfileId,
         webkit_store: String,
-        folder: String,
-        engine_profile: Option<EngineProfileId>,
-        shared_engine: Option<EngineProfileId>,
-        shared_containers: Vec<ContainerData>,
+        deleted: DeletedProfile,
     },
     DeleteContainer(ContainerData),
     ShareProfileData {
@@ -448,61 +466,21 @@ impl Intent {
             ),
             Action::DeleteProfile { profile } => {
                 let state = coordinator.store.snapshot();
-                let folder = crate::reconcile::canonical_profile_folder(&state, profile);
-                let engine = coordinator.engine();
-                let current_engine = coordinator
-                    .engine_profile(profile)
-                    .map(|id| (folder.clone(), id))
-                    .or_else(|| {
-                        coordinator
-                            .bridge
-                            .lock()
-                            .lifecycle
-                            .profiles
-                            .orphaned
-                            .iter()
-                            .find(|(other, _)| {
-                                crate::idle_profiles::same_folder(other, &folder, engine.as_deref())
-                            })
-                            .map(|(other, id)| (other.clone(), *id))
-                    });
-                let shared = state.profiles.keys().any(|other| {
-                    other != profile
-                        && (crate::idle_profiles::same_profile_folder(
-                            &state,
-                            other,
-                            &folder,
-                            engine.as_deref(),
-                        ) || current_engine.as_ref().is_some_and(|(owner_folder, id)| {
-                            coordinator.engine_profile(other) == Some(*id)
-                                || crate::idle_profiles::same_profile_folder(
-                                    &state,
-                                    other,
-                                    owner_folder,
-                                    engine.as_deref(),
-                                )
-                        }))
-                });
-                let current_engine = current_engine.map(|(_, id)| id);
-                let shared_containers = state
-                    .profiles
-                    .get(profile)
-                    .filter(|_| shared)
-                    .map(|owner| {
-                        owner
-                            .containers
-                            .iter()
-                            .map(|c| coordinator.container_data(&state, profile, &c.id))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let Some(note) = coordinator.note_for_deleting(&state, profile) else {
+                    return Intent::None;
+                };
+                let containers = note
+                    .containers
+                    .iter()
+                    .map(|container| coordinator.container_data(&state, profile, container))
+                    .collect();
                 Intent::DeleteProfile {
-                    shared_containers,
-                    profile: profile.clone(),
-                    webkit_store: state.engine_profile(profile),
-                    folder,
-                    engine_profile: (!shared).then_some(current_engine).flatten(),
-                    shared_engine: shared.then_some(current_engine).flatten(),
+                    webkit_store: note.data.clone(),
+                    deleted: DeletedProfile {
+                        engine: coordinator.engine_profile(profile),
+                        containers,
+                        note,
+                    },
                 }
             }
             Action::DeleteContainer { profile, container } => {

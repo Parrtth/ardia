@@ -1,9 +1,8 @@
 use super::{
-    App, AppCoordinator, DownloadsChoice, DownloadsQuestion, Shell, ShellEffect, UnboundedReceiver,
+    App, AppCoordinator, DownloadsChoice, DownloadsQuestion, Shell, ShellEffect, WakeReceiver,
 };
 
-#[cfg_attr(target_os = "linux", path = "linux.rs")]
-mod native;
+use crate::platform::shell_backend as native;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod windows;
@@ -42,10 +41,10 @@ impl Shell {
 
     pub(super) async fn wait_for_pump(
         &mut self,
-        wakes: &mut UnboundedReceiver<()>,
+        wakes: &mut WakeReceiver,
         _: impl FnMut(&mut Self),
     ) -> bool {
-        futures::StreamExt::next(wakes).await.is_some()
+        wakes.recv().await.is_some()
     }
 
     fn choose_sync_folder(&self, id: uuid::Uuid, prompt: &'static str, cx: &mut App) {
@@ -100,5 +99,6 @@ impl Shell {
 
     pub(super) fn note_app_active(coordinator: &AppCoordinator, active: bool) {
         crate::calendar::note_app_active(coordinator, active);
+        crate::global_hotkey::note_app_active(coordinator, active);
     }
 }

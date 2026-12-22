@@ -433,7 +433,7 @@ pub fn calendar_preview(
 }
 
 pub fn calendar_tab(tab: &Tab) -> bool {
-    tab.pin.is_some() && is_calendar_url(tab.pinned_url.as_deref().unwrap_or(&tab.url))
+    tab.pin.is_some() && is_calendar_url(tab.pin_home())
 }
 
 pub fn next_meeting_text(
@@ -797,7 +797,7 @@ pub fn alert_right_clearance(layout: &ChromeLayout, on_right: bool) -> Option<f3
     if layout.sidebar.is_some() {
         return Some(layout.sidebar_width);
     }
-    layout.peek.map(|peek| layout.frame.peek.left + peek.w)
+    layout.peek.map(|peek| layout.frame.inset + peek.w)
 }
 
 pub fn tile_badge(c: &crate::window::chrome::Chrome, tab: &Tab) -> Option<AnyElement> {
