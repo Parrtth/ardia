@@ -734,7 +734,7 @@ impl NativeViews {
         })
     }
 
-    fn is_showing_any(&self) -> bool {
+    pub(super) fn is_showing_any(&self) -> bool {
         self.views.iter().any(AttachedView::is_reachable)
     }
 

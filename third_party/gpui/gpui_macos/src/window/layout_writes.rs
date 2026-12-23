@@ -203,7 +203,7 @@ fn record_with_reentrant(writer: Writer, window: usize, reentrant: bool) {
 
 fn note_in_ledger(writer: Writer, window: usize, reentrant: bool) {
     let observer = BURST_OBSERVER.get();
-    let turn = TURN.load(Ordering::Acquire);
+    let turn = turn();
     LEDGER.with(|ledger| {
         if let Ok(mut ledger) = ledger.try_borrow_mut() {
             ledger.note(turn, window, writer, reentrant, observer);
@@ -224,7 +224,11 @@ extern "C" fn begin_turn(
     }
 }
 
-fn watching_turns() -> bool {
+pub(super) fn turn() -> u64 {
+    TURN.load(Ordering::Acquire)
+}
+
+pub(super) fn watching_turns() -> bool {
     if let Some(watching) = WATCHING_TURNS.get() {
         return watching;
     }

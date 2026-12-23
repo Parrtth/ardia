@@ -103,6 +103,7 @@ mod liquid_glass;
 pub(crate) mod native_views;
 mod present_mode;
 mod renderer_health;
+mod resize_rest;
 mod snapshot;
 mod traffic_lights;
 mod underlay;
@@ -6078,12 +6079,14 @@ extern "C" fn view_will_start_live_resize(this: &AnyObject, _: Sel) {
     }
     let window_state = unsafe { get_window_state(this) };
     window_state.lock().renderer.forget_last_resize_step();
+    resize_rest::begin(&window_state);
 }
 
 extern "C" fn view_did_end_live_resize(this: &AnyObject, _: Sel) {
     unsafe {
         let _: () = msg_send![super(this, class!(NSView)), viewDidEndLiveResize];
     }
+    resize_rest::end();
     let window_state = unsafe { get_window_state(this) };
     if !layout_writes::in_layout_or_display_callback() {
         present_pending_resize(&window_state, window_state.lock());

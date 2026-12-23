@@ -1,5 +1,6 @@
 use super::*;
 use objc2_core_graphics::CGColor;
+use std::time::{Duration, Instant};
 
 const TOOLBAR: f64 = 50.;
 const MARGIN: f64 = 8.;
@@ -565,7 +566,125 @@ fn a_drag_that_ends_with_its_frames_in_flight_lands_at_its_final_size() {
     dragged.close();
 }
 
+const BUSY_STEPS: usize = 24;
+const BUSY_STEP: Duration = Duration::from_millis(8);
+const REST: Duration = Duration::from_millis(8);
+
+fn fetch_a_queued_event(host: &AnyObject) {
+    const APPLICATION_DEFINED: usize = 15;
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let number: isize = msg_send![host, windowNumber];
+        let event: *mut AnyObject = msg_send![
+            class!(NSEvent),
+            otherEventWithType: APPLICATION_DEFINED,
+            location: Point { x: 0., y: 0. },
+            modifierFlags: 0usize,
+            timestamp: 0f64,
+            windowNumber: number,
+            context: ptr::null_mut::<AnyObject>(),
+            subtype: 0i16,
+            data1: 0isize,
+            data2: 0isize
+        ];
+        let _: () = msg_send![app, postEvent: event, atStart: Bool::NO];
+        let until: *mut AnyObject = msg_send![class!(NSDate), distantFuture];
+        let mode = ns_string(c"NSEventTrackingRunLoopMode");
+        let fetched: *mut AnyObject = msg_send![
+            app,
+            nextEventMatchingMask: usize::MAX,
+            untilDate: until,
+            inMode: &*mode,
+            dequeue: Bool::YES
+        ];
+        assert!(!fetched.is_null());
+    }
+}
+
+struct Fetch {
+    took: Duration,
+    replies: usize,
+}
+
+impl Dragged {
+    fn fetches_between_busy_steps(&self) -> Vec<Fetch> {
+        let replies = Rc::new(Cell::new(0));
+        let conversation = self.platform.foreground_executor().spawn({
+            let replies = replies.clone();
+            let other_side = self.platform.background_executor();
+            async move {
+                loop {
+                    other_side.spawn(async {}).await;
+                    replies.set(replies.get() + 1);
+                }
+            }
+        });
+        assert!(run_main_queue_until(|| replies.get() > 0));
+        let fetches = (0..BUSY_STEPS)
+            .map(|step| {
+                objc2::rc::autoreleasepool(|_| {
+                    let (started, heard) = (Instant::now(), replies.get());
+                    self.drag_top_left(if step % 2 == 0 { 4. } else { -4. }, 0.);
+                    while started.elapsed() < BUSY_STEP {
+                        std::hint::spin_loop();
+                    }
+                    let asked = Instant::now();
+                    fetch_a_queued_event(&self.host);
+                    Fetch {
+                        took: asked.elapsed(),
+                        replies: replies.get() - heard,
+                    }
+                })
+            })
+            .collect();
+        drop(conversation);
+        fetches
+    }
+}
+
+fn a_drag_that_never_idles_still_gives_the_page_time() {
+    let mut dragged = Dragged::open(247, DOCKED);
+    dragged.park();
+    dragged.land("the page opens");
+    let before = dragged.fetches_between_busy_steps();
+    dragged.set_live(true);
+    let beside_a_page = dragged.fetches_between_busy_steps();
+    dragged.set_live(false);
+    let after = dragged.fetches_between_busy_steps();
+    dragged.pages.clear();
+    dragged.set_live(true);
+    let without_a_page = dragged.fetches_between_busy_steps();
+    dragged.set_live(false);
+
+    let rests = |fetches: &[Fetch]| fetches.iter().filter(|fetch| fetch.took >= REST).count();
+    let replies = |fetches: &[Fetch]| fetches.iter().map(|fetch| fetch.replies).max().unwrap_or(0);
+    let every_other_fetch_rests = |fetches: &[Fetch]| {
+        fetches
+            .windows(2)
+            .all(|pair| pair.iter().any(|fetch| fetch.took >= REST))
+    };
+    for (when, fetches) in [
+        ("before a drag", &before),
+        ("in a drag, beside a page", &beside_a_page),
+        ("after the drag", &after),
+        ("in a drag, without a page", &without_a_page),
+    ] {
+        println!(
+            "Busy steps {when}: {} of {BUSY_STEPS} fetches rest, at most {} replies in one",
+            rests(fetches),
+            replies(fetches)
+        );
+    }
+    assert!(every_other_fetch_rests(&beside_a_page));
+    assert!(replies(&beside_a_page) > 3);
+    for unhurried in [&before, &after, &without_a_page] {
+        assert!(!every_other_fetch_rests(unhurried));
+    }
+    dragged.close();
+}
+
 pub(super) fn run() {
+    a_drag_that_never_idles_still_gives_the_page_time();
     the_page_grows_and_shrinks_with_the_window_while_the_chrome_is_late();
     a_page_that_ends_up_where_it_was_gets_its_size_back();
     only_a_live_resize_of_a_page_proven_to_follow_leads();
