@@ -45,8 +45,11 @@ errors, iOS 26 minimum, iPhone only.
     view, the request alerts, the password save banner and fill pill, and the summary stage.
   - `ArdiaBrowsing`: the browsing screen, its bar, gestures, overlays and reader root.
   - `ArdiaDuo`: the iPhone Duo surfaces. The wide and half-folded layouts (page card, toolbar, sidebar and its
-    panel) and the open Duo's tab rail in the status strip. `ScreenSpace`, `ScreenLayout`, `DuoCanvas`, the hinge and
-    division probes and `DuoMetrics` live in `ArdiaDesign/Screen` because search and the app read them too.
+    panel) and the open Duo's tab rail in the status strip. `ScreenSpace`, `ScreenLayout`, `DuoCanvas`, the hinge,
+    division and occlusion probes and `DuoMetrics` live in `ArdiaDesign/Screen` because search and the app read them too.
+    The occlusion probe ignores the safe area on purpose: inside it, an open Duo reports no status area (#14743).
+    `BarStrip` lives there too: on the closed Duo the page, start and deck bars put their side buttons in the status
+    strip, and only the deck goes back to one row while its keyboard is up, so no button rides up under the clock (#14744).
   - `ArdiaSearch`: the search stage, field, rows and voice.
   - `ArdiaStart`, `ArdiaDeck`, `ArdiaLibrary`, `ArdiaPageMenu`, `ArdiaSettings`, `ArdiaOnboarding`: one screen each.
   - Feature modules depend only on `ArdiaDesign` and `ArdiaShell`. Only three more edges exist: `ArdiaBrowsing` and
@@ -282,6 +285,8 @@ Security (every external input is untrusted)
 - Ids come from the system random source. Secrets are zeroized in Rust and never logged. The log bridge passes only
   static codes.
 - Copy Link from a private tab writes a local-only pasteboard item that expires after two minutes.
+- Copied and shared page links lose their trackers through `core.cleanLink` (`clean_url` in `crates/ardia-mobile`, the
+  desktop's rule). `LinkPasteboard` takes only a `CleanLink`. Files and links that aren't http or https stay as they are.
 
 ## Release
 

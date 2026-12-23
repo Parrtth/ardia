@@ -80,6 +80,8 @@ pub mod full_screen_menu_bar;
 pub mod global_hotkey;
 pub mod gpu_access;
 pub mod handoff;
+#[cfg(test)]
+mod held_clock_tests;
 mod held_windows;
 pub mod hidden_frames;
 #[path = "hidden_pages/mod.rs"]

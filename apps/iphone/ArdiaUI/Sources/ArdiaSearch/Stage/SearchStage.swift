@@ -118,6 +118,7 @@ struct SearchStage: View {
       query.update(text)
       if query.context.currentPage != nil { selectAllToken += 1 }
     }
+    .onChange(of: model.isIncognito) { _, on in if on { query.setIncognito(true) } }
     .onChange(of: query.scope) { was, now in
       if was == nil, now != nil { model.haptics.play(.selection) }
     }
@@ -152,7 +153,7 @@ struct SearchStage: View {
       maxHeight: maxHeight,
       opensDownward: opensDownward,
       rowActions: rowActions,
-      pinActions: SearchPinActions(open: openPin, copyLink: copy, share: share),
+      pinActions: SearchPinActions(open: openPin, copyLink: copyLink, share: share),
       close: { close(fromDrag: false) },
       scrolled: { listScroll = $0 }
     )
@@ -525,9 +526,8 @@ struct SearchStage: View {
 
   private func copyLink(_ value: String) {
     #if canImport(UIKit)
-    guard incognito else { return copy(value) }
-    guard value.utf8.count <= SearchInput.longestPaste, let url = URL(string: value) else { return }
-    LinkPasteboard.copy(url, isPrivate: true)
+    guard value.utf8.count <= SearchInput.longestPaste, let url = URL(string: value) else { return incognito ? () : copy(value) }
+    LinkPasteboard.copy(model.core.cleanLink(url), isPrivate: incognito)
     #endif
   }
 

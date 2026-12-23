@@ -1,5 +1,6 @@
 import ArdiaCoreKit
 import ArdiaDeck
+import ArdiaDesign
 import ArdiaLibrary
 import ArdiaSettings
 import ArdiaShell
@@ -7,6 +8,7 @@ import ArdiaShell
 import Foundation
 import Testing
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 @testable import ArdiaRuntime
 
@@ -433,6 +435,32 @@ struct AdapterTests {
   }
 }
 
+private final class ShownPage: PageCommands {
+  let pageInfo: PageInfo?
+  let pageHasApp = false
+
+  init(_ tab: CoreTab, url: String, title: String) {
+    pageInfo = PageInfo(
+      tabID: tab.id, url: URL(string: url), title: title, host: "", isPrivate: tab.isPrivate,
+      isNotSecure: false, isLoading: false, hasFailed: false, canGoBack: false, canGoForward: false, canFind: true, shareableURL: nil,
+      isReaderAvailable: false, isReaderShown: false, zoomPercent: 100, canZoomIn: true, canZoomOut: true, isDesktopSite: false,
+      canPrint: true, canSummarize: false)
+  }
+
+  func find() {}
+  func reload() {}
+  func stop() {}
+  func goBack() {}
+  func goForward() {}
+  func share() {}
+  func toggleReader() {}
+  func zoom(_ change: PageZoomChange) {}
+  func setDesktopSite(_ enabled: Bool) {}
+  func print() {}
+  func summarize() {}
+  func openInApp() {}
+}
+
 @Suite("Adapter rules with fakes")
 struct AdapterRuleTests {
   private func deckTab(_ id: String, page: String, position: Double = 1, lastActiveMs: Int64 = 1) -> MobileTab {
@@ -656,7 +684,7 @@ struct AdapterRuleTests {
     #expect(scrollTo(compensated - 5 + 25) == .down)
   }
 
-  @Test("Copy Link from the page menu keeps a private page on this device and confirms only in the menu")
+  @Test("Copying from the page menu keeps a private page on this device and confirms only in the menu")
   func pageMenuCopyLink() async throws {
     let scratch = try Scratch()
     defer { scratch.remove() }
@@ -666,22 +694,62 @@ struct AdapterRuleTests {
     defer { defaults.removePersistentDomain(forName: suite) }
     let model = AppModel(core: runtime)
     let sites = SiteStore(defaults: defaults)
-    var copied: [(url: URL, isPrivate: Bool)] = []
+    var copied: [(text: String, isPrivate: Bool)] = []
     let source = LivePageMenuSource(
       model: model, runtime: runtime, sync: SyncCoordinator(runtime: runtime, paths: scratch.paths, deviceName: "iPhone"),
       currentSpace: { nil }, web: WebSession(), sites: sites,
       nightShade: NightShadeController(sites: sites, globalMode: { .disabled }, webViews: { [] }),
       translation: TranslationPreferences(runtime: nil, defaults: defaults),
-      copyLink: { copied.append(($0, $1)) })
-    for (url, isPrivate) in [("https://open.example/", false), ("https://private.example/", true)] {
+      copyLink: { copied.append(($0.text, $1)) })
+    for (url, isPrivate) in [("https://open.example/?utm_source=mail", false), ("https://private.example/?fbclid=x", true)] {
       try runtime.apply(.open(url: url, isPrivate: isPrivate, fromAnotherApp: false), nowMs: Date().unixMilliseconds)
       model.refreshTabs()
       source.perform(.copyLink)
+      source.perform(.copyLinkAsMarkdown)
     }
-    #expect(copied.map(\.url.absoluteString) == ["https://open.example/", "https://private.example/"])
-    #expect(copied.map(\.isPrivate) == [false, true])
+    let tab = try #require(model.selectedTab)
+    _ = try await runtime.commitNavigation(
+      CoreNavigationCommit(
+        tabId: tab.id, navigationId: 1, url: "https://untitled.example/", title: "Old", faviconUrl: nil, transition: .link,
+        canGoBack: false, canGoForward: false, committedMs: Date().unixMilliseconds))
+    model.refreshTabs()
+    #expect(model.selectedTab?.title == "Old")
+    for (url, title) in [("https://untitled.example/", ""), ("https://failed.example/", "Old")] {
+      let page = ShownPage(tab, url: url, title: title)
+      model.pageCommands = page
+      source.perform(.copyLinkAsMarkdown)
+    }
+    #expect(copied.map { "\($0.text) \($0.isPrivate)" } == [
+      "https://open.example/ false",
+      "[https://open.example/](https://open.example/) false",
+      "https://private.example/ true",
+      "[https://private.example/](https://private.example/) true",
+      "[https://untitled.example/](https://untitled.example/) true",
+      "[https://failed.example/](https://failed.example/) true",
+    ])
     #expect(model.toasts.current == nil)
     await runtime.close()
+  }
+
+  @Test("Copied, shared and exported links lose only their trackers", arguments: [
+    ("https://shop.example/item?id=7&utm_source=mail&fbclid=x#reviews", "https://shop.example/item?id=7#reviews"),
+    ("https://youtu.be/abc?si=tracker&t=42", "https://youtu.be/abc?t=42"),
+    ("https://files.example/a.zip?X-Amz-Expires=60&X-Amz-Signature=ab%2Fcd", "https://files.example/a.zip?X-Amz-Expires=60&X-Amz-Signature=ab%2Fcd"),
+    ("file:///tmp/a.pdf?utm_source=mail", "file:///tmp/a.pdf?utm_source=mail"),
+    ("mailto:a@b.example?utm_source=mail", "mailto:a@b.example?utm_source=mail"),
+  ])
+  func cleanLinks(link: String, clean: String) throws {
+    let runtime = CoreRuntime()
+    let url = try #require(URL(string: link))
+    let copied = try #require(LinkPasteboard.items(for: runtime.cleanLink(url)).first)
+    #expect((copied[UTType.url.identifier] as? URL)?.absoluteString == clean)
+    #expect(copied[UTType.utf8PlainText.identifier] as? String == clean)
+    let page = NSObject()
+    let shared = runtime.cleanShareItems([url, page])
+    #expect((shared.first as? URL)?.absoluteString == clean)
+    #expect(shared.last as? NSObject === page)
+    let tabs = [false, true].map { CoreTab(id: "\($0)", url: link, title: "", isPrivate: $0, lastActiveMs: 1) }
+    #expect(LiveServices.exportedTabs(tabs, core: runtime) == clean)
   }
 
   @Test("Transient folder unavailability maps to notConnected while a missing folder stays folderUnreadable")

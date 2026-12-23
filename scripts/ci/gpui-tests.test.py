@@ -6118,6 +6118,107 @@ class WindowsArchiveTest(unittest.TestCase):
                         self.assertTrue(path.exists(), path)
                 self.assertEqual(build(), (baseline, ["stale-test"]))
 
+    def test_focused_cache_drops_same_package_feature_split_and_transitive_stale_tests(self):
+        self.put("Cargo.toml", b'[workspace]\nresolver="2"\nmembers=["base","mid","top","untouched"]\n')
+        self.put("base/Cargo.toml", (
+            '[package]\nname="base"\nversion="0.1.0"\nedition="2021"\n[features]\nalt=[]\n'
+        ).encode())
+        self.put("base/src/lib.rs", (
+            '#[cfg(feature = "alt")] mod alt_only;\n'
+            'pub fn val() -> u32 { 1 }\n'
+            '#[test] fn base_t() { assert_eq!(val(), 1); }\n'
+        ).encode())
+        self.put("base/src/alt_only.rs", b"pub fn alt_val() -> u32 { 1 }\n")
+        self.put("mid/Cargo.toml", (
+            '[package]\nname="mid"\nversion="0.1.0"\nedition="2021"\n'
+            '[dependencies]\nbase={path="../base"}\n[dev-dependencies]\nbase={path="../base",features=["alt"]}\n'
+        ).encode())
+        self.put("mid/src/lib.rs", b"pub fn val() -> u32 { base::val() }\n#[test] fn mid_t() { assert_eq!(val(), 1); }\n")
+        self.put("mid/tests/mid_int.rs", b"#[test] fn int_t() { assert_eq!(mid::val(), 1); }\n")
+        self.put("top/Cargo.toml", (
+            '[package]\nname="top"\nversion="0.1.0"\nedition="2021"\n'
+            '[dependencies]\nbase={path="../base",features=["alt"]}\n'
+        ).encode())
+        self.put("top/src/lib.rs", b"pub fn val() -> u32 { base::val() }\n")
+        self.put("untouched/Cargo.toml", b'[package]\nname="untouched"\nversion="0.1.0"\nedition="2021"\n')
+        self.put("untouched/src/lib.rs", b"pub fn ok() -> u32 { 7 }\n#[test] fn untouched_t() { assert_eq!(ok(), 7); }\n")
+        cargo = self.scratch_cargo([])
+
+        def build(*packages):
+            active = set()
+            rebuilt = []
+            cmd = ["cargo", "test", "--no-run", "--message-format=json"]
+            for pkg in packages:
+                cmd += ["-p", pkg]
+            for line in cargo(cmd).splitlines():
+                message = json.loads(line)
+                gpui.collect_artifacts(message, active)
+                if message["reason"] == "compiler-artifact" and not message["fresh"] and message.get("executable"):
+                    rebuilt.append((message["target"]["name"], tuple(message["target"]["kind"])))
+            return active, rebuilt
+
+        def exe_for(artifacts, stem):
+            found = [path for path in artifacts if path.name.startswith(f"{stem}-")
+                     and gpui.HASHED_EXECUTABLE.fullmatch(path.name)]
+            self.assertEqual(len(found), 1, (stem, artifacts))
+            return found[0]
+
+        with patch.object(gpui, "capture", side_effect=cargo), patch.dict(os.environ, CARGO_INCREMENTAL="0"):
+            base_art, _ = build("base")
+            mid_art, _ = build("mid")
+            untouched_art, _ = build("untouched")
+            base_exe = exe_for(base_art, "base")
+            mid_exe = exe_for(mid_art, "mid")
+            mid_int_exe = exe_for(mid_art, "mid_int")
+            untouched_exe = exe_for(untouched_art, "untouched")
+
+            top_art, _ = build("top")
+            future = gpui.time.time() + 5
+            unused_base = self.root / "base/src/unused.rs"
+            unused_base.write_text("pub fn never_compiled() {}\n")
+            os.utime(unused_base, (future, future))
+            gpui.prune_stale_artifacts(top_art, test_cache=True)
+            for path in (base_exe, mid_exe, mid_int_exe, untouched_exe):
+                self.assertTrue(path.exists(), f"fresh binary pruned for uncompiled file: {path}")
+            _, base_rebuilt = build("base")
+            self.assertEqual(base_rebuilt, [])
+
+            alt_only = self.root / "base/src/alt_only.rs"
+            alt_only.write_text("pub fn alt_val() -> u32 { 2 }\n")
+            os.utime(alt_only, (future + 2, future + 2))
+            top_alt, _ = build("top")
+            for path in top_alt:
+                if path.suffix == ".rlib" and path.is_file():
+                    os.utime(path, (future + 3, future + 3))
+            gpui.prune_stale_artifacts(top_alt, test_cache=True)
+            self.assertTrue(base_exe.exists(), "non-alt base test must stay cached when only alt_only.rs changes")
+            _, base_rebuilt_after_alt = build("base")
+            self.assertEqual(base_rebuilt_after_alt, [])
+            for path in (mid_exe, mid_int_exe):
+                self.assertFalse(path.exists(), f"alt-dependent stale binary survived rebuild: {path}")
+
+            mid_art, _ = build("mid")
+            mid_exe = exe_for(mid_art, "mid")
+            mid_int_exe = exe_for(mid_art, "mid_int")
+
+            changed = self.root / "base/src/lib.rs"
+            changed.write_text(
+                '#[cfg(feature = "alt")] mod alt_only;\n'
+                'pub fn val() -> u32 { 2 }\n'
+                '#[test] fn base_t() { assert_eq!(val(), 2); }\n'
+            )
+            os.utime(changed, (future + 6, future + 6))
+            top_after, _ = build("top")
+            for path in top_after:
+                if path.suffix == ".rlib" and path.is_file():
+                    os.utime(path, (future + 7, future + 7))
+            gpui.prune_stale_artifacts(top_after, test_cache=True)
+            for path in (base_exe, mid_exe, mid_int_exe):
+                self.assertFalse(path.exists(), f"stale binary survived rebuild: {path}")
+            self.assertTrue(untouched_exe.exists(), "untouched test binary should remain cached")
+            _, untouched_rebuilt = build("untouched")
+            self.assertEqual(untouched_rebuilt, [])
+
     def test_lint_cache_prunes_superseded_units_and_keeps_live_dependencies(self):
         for crate, count in (("ardia_app", 3), ("ardia_ui", 2), ("integration", 1)):
             for index in range(count):
@@ -7670,12 +7771,58 @@ unused = { path = "unused", optional = true }
         defaults = set(app.get("features", {}).get("default", []))
         self.assertTrue(set(required).isdisjoint(defaults), "bin ardia required-features must stay off default")
         self.assertNotIn("ardia-app", gpui.workspace_bins(workspace))
+        declared = gpui.workspace_executable_targets()
+        self.assertNotIn("bin-ardia", declared["ardia-app"])
+        self.assertNotIn("test-bin-ardia", declared["ardia-app"])
+        self.assertIn("ardia", gpui.gated_workspace_bins(declared))
         offenders = [
             path.relative_to(gpui.REPO).as_posix()
             for path in (gpui.REPO / "crates/ardia-app").rglob("*.rs")
             if "CARGO_BIN_EXE_ardia" in path.read_text(encoding="utf-8", errors="replace")
         ]
         self.assertEqual(offenders, [])
+
+    def test_workspace_executable_targets_skips_feature_gated_bins_and_prunes_promoted_copies(self):
+        fake_workspace = {
+            "ardia-app": {
+                "features": {"default": ["gui"], "gui": ["extra"], "extra": [], "bin": []},
+                "targets": [
+                    {"name": "ardia_app", "kind": ["lib"], "test": True},
+                    {"name": "ardia", "kind": ["bin"], "test": False, "required-features": ["bin"]},
+                    {"name": "helper", "kind": ["bin"], "test": False},
+                    {"name": "default_gated", "kind": ["bin"], "test": True, "required-features": ["default", "extra"]},
+                    {"name": "integration", "kind": ["test"], "test": True},
+                ],
+            },
+        }
+        with patch.object(gpui, "workspace_packages", return_value=fake_workspace):
+            declared = gpui.workspace_executable_targets()
+            self.assertEqual(
+                declared["ardia-app"],
+                {"test-lib-ardia_app", "bin-helper", "bin-default_gated", "test-bin-default_gated", "test-integration-test-integration"},
+            )
+            self.assertEqual(gpui.gated_workspace_bins(declared), {"ardia"})
+            live = self.cargo_unit("ardia-app", 1, "test-lib-ardia_app")
+            gated = self.cargo_unit("ardia-app", 2, "bin-ardia")
+            promoted = self.put(self.target / "ardia", b"x" * 2**20)
+            kept_helper = self.cargo_unit("ardia-app", 3, "bin-helper")
+            kept_promoted = self.put(self.target / "helper", b"keep")
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                gpui.prune_stale_artifacts({live}, [self.target], test_cache=True)
+            self.assertTrue(live.exists())
+            self.assertTrue(kept_helper.exists())
+            self.assertTrue(kept_promoted.exists())
+            self.assertFalse(gated.exists())
+            self.assertFalse(promoted.exists())
+            self.assertIn("deleted targets 1.0 MiB", log.getvalue())
+            orphan_promoted = self.put(self.target / "ardia", b"y" * 2**20)
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                gpui.prune_stale_artifacts({live}, [self.target], test_cache=True)
+            self.assertFalse(orphan_promoted.exists())
+            self.assertIn("deleted targets 1.0 MiB", log.getvalue())
+            active_promoted = self.put(self.target / "ardia", b"z" * 16)
+            gpui.prune_stale_artifacts({live, active_promoted}, [self.target], test_cache=True)
+            self.assertTrue(active_promoted.exists())
 
     def test_ensure_rust_toolchain_prefers_installed_default_before_parallel_workers(self):
         fake_list = SimpleNamespace(returncode=0, stdout="stable-x86_64-unknown-linux-gnu (default)\n")

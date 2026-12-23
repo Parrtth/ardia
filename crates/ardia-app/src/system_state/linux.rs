@@ -2,10 +2,10 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::system_state::{MemoryPressure, SystemState};
+use crate::system_state::{MemoryPressure, SystemState, WatchHub};
 
 #[path = "linux/psi.rs"]
 mod psi;
@@ -105,7 +105,7 @@ fn battery_level(charges: &[(ChargeUnit, u64, u64)]) -> Option<f64> {
     Some(sum / charges.len() as f64)
 }
 
-pub(super) fn power_state(root: &Path) -> (bool, Option<f64>) {
+fn power_state(root: &Path) -> (bool, Option<f64>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return (false, None);
     };
@@ -200,18 +200,46 @@ fn combined_memory_pressure(
     psi.map_or(avail, |psi| worse(psi, avail))
 }
 
-pub fn read() -> SystemState {
-    let (on_battery, battery_level) = power_state(Path::new(POWER_SUPPLY_ROOT));
+pub(crate) fn read() -> SystemState {
+    PowerFiles::of_this_machine().wait_for_state()
+}
+
+pub(crate) fn read_memory_now() -> SystemState {
     let (physical_memory, available) =
         crate::posix::read_lossy(MEMINFO).map_or((0, None), |text| meminfo(&text));
     let memory_pressure = combined_memory_pressure(psi_pressure(), physical_memory, available);
     SystemState {
-        on_battery,
-        battery_level,
-        low_power_mode: crate::posix::read_lossy(PLATFORM_PROFILE)
-            .is_some_and(|profile| low_power_profile(&profile)),
         memory_pressure,
         physical_memory,
+        power_unread: true,
+        ..SystemState::default()
+    }
+}
+
+#[derive(Clone)]
+struct PowerFiles {
+    supplies: PathBuf,
+    profile: PathBuf,
+}
+
+impl PowerFiles {
+    fn of_this_machine() -> Self {
+        Self {
+            supplies: POWER_SUPPLY_ROOT.into(),
+            profile: PLATFORM_PROFILE.into(),
+        }
+    }
+
+    fn wait_for_state(&self) -> SystemState {
+        let (on_battery, battery_level) = power_state(&self.supplies);
+        SystemState {
+            on_battery,
+            battery_level,
+            low_power_mode: crate::posix::read_lossy(&self.profile)
+                .is_some_and(|profile| low_power_profile(&profile)),
+            power_unread: false,
+            ..read_memory_now()
+        }
     }
 }
 
@@ -284,8 +312,8 @@ fn drain_uevents(socket: &OwnedFd, poll_err: bool) -> (bool, bool) {
     (power, keep)
 }
 
-fn open_profile() -> Option<File> {
-    let file = File::open(PLATFORM_PROFILE).ok()?;
+fn open_profile(path: &Path) -> Option<File> {
+    let file = File::open(path).ok()?;
     read_at_start(&file, &mut [0u8; 64])?;
     Some(file)
 }
@@ -326,15 +354,25 @@ struct Watcher {
 }
 
 impl Watcher {
-    fn run(mut self) {
+    fn open(files: &PowerFiles, uevents: Option<OwnedFd>) -> Self {
+        Self {
+            uevents,
+            profile: open_profile(&files.profile),
+            psi: own_pressure_files()
+                .iter()
+                .filter_map(|path| open_psi(path))
+                .collect(),
+            started: Instant::now(),
+        }
+    }
+
+    fn run(mut self, hub: &WatchHub, files: &PowerFiles) {
         loop {
             self.sample_psi();
-            if let Some(hub) = crate::system_state::WatchHub::existing() {
-                if let Some(level) = psi_pressure() {
-                    hub.refresh_memory_pressure(level);
-                }
-                hub.refresh_with(read);
+            if let Some(level) = psi_pressure() {
+                hub.refresh_memory_pressure(level);
             }
+            hub.refresh_with(|| files.wait_for_state());
             let deadline = Instant::now() + Duration::from_millis(self.next_timeout_ms());
             self.wait_for_cycle(deadline);
         }
@@ -477,26 +515,20 @@ impl Watcher {
     }
 }
 
+fn watch_power(
+    hub: &'static WatchHub,
+    files: PowerFiles,
+    uevents: fn() -> Option<OwnedFd>,
+) -> bool {
+    crate::counted::thread_under("ardia-sys-state", crate::counted::token(), move || {
+        Watcher::open(&files, uevents()).run(hub, &files);
+    })
+    .is_ok()
+}
+
 pub(crate) fn start_notifications() -> bool {
-    let uevents = uevent_socket();
-    let profile = open_profile();
-    let psi: Vec<PsiSource> = own_pressure_files()
-        .iter()
-        .filter_map(|path| open_psi(path))
-        .collect();
-    if uevents.is_none() && profile.is_none() && psi.is_empty() {
-        return false;
-    }
-    let watcher = Watcher {
-        uevents,
-        profile,
-        psi,
-        started: Instant::now(),
-    };
-    std::thread::Builder::new()
-        .name("ardia-sys-state".into())
-        .spawn(move || watcher.run())
-        .is_ok()
+    WatchHub::existing()
+        .is_some_and(|hub| watch_power(hub, PowerFiles::of_this_machine(), uevent_socket))
 }
 
 #[cfg(test)]
@@ -505,7 +537,6 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use crate::system_state::WatchHub;
 
     fn supply(root: &Path, name: &str, attributes: &[(&str, &str)]) {
         let dir = root.join(name);
@@ -822,5 +853,65 @@ mod tests {
                 (false, true, 3)
             ]
         );
+    }
+
+    fn a_silent_battery_never_holds_the_caller(uevents: fn() -> Option<OwnedFd>) {
+        const GIVE_UP: Duration = Duration::from_secs(60);
+        let root = tempfile::tempdir().expect("tempdir");
+        let battery = root.path().join("BAT0");
+        supply(
+            root.path(),
+            "BAT0",
+            &[("status", "Discharging"), ("capacity", "60")],
+        );
+        let kind = battery.join("type");
+        let name = std::ffi::CString::new(kind.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let hub: &'static WatchHub = Box::leak(Box::new(WatchHub::new(read_memory_now())));
+        let (tell, notices) = std::sync::mpsc::channel();
+        hub.subscribe(Arc::new(move || {
+            let state = hub.snapshot();
+            if !state.power_unread {
+                let _ = tell.send(state);
+            }
+        }));
+        let files = PowerFiles {
+            supplies: root.path().to_path_buf(),
+            profile: root.path().join("missing"),
+        };
+        let (started, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ours = files.clone();
+            hub.start_with(
+                || watch_power(hub, files, uevents),
+                move || ours.wait_for_state(),
+            );
+            let _ = started.send(crate::system_state::current_for_hub(Some(hub), false));
+        });
+        let first = returned
+            .recv_timeout(GIVE_UP)
+            .expect("the caller waits for a battery that never answers");
+        assert!(first.power_unread && !first.on_battery);
+        assert!(first.physical_memory > 0);
+        assert!(notices.try_recv().is_err());
+
+        let mut answer = std::fs::OpenOptions::new().write(true).open(&kind).unwrap();
+        assert!(hub.snapshot().power_unread);
+        let plain = battery.join("plain");
+        std::fs::write(&plain, "Battery\n").unwrap();
+        std::fs::rename(&plain, &kind).unwrap();
+        std::io::Write::write_all(&mut answer, b"Battery\n").unwrap();
+        drop(answer);
+        let read = notices
+            .recv_timeout(GIVE_UP)
+            .expect("one notice once the battery answers");
+        assert!(read.on_battery && !read.power_unread);
+        assert_eq!(read.battery_level, Some(0.6));
+    }
+
+    #[test]
+    fn a_silent_battery_never_holds_the_caller_with_or_without_change_notices() {
+        a_silent_battery_never_holds_the_caller(uevent_socket);
+        a_silent_battery_never_holds_the_caller(|| None);
     }
 }

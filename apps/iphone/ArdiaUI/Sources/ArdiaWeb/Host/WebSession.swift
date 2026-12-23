@@ -455,8 +455,9 @@ public final class WebSession {
   }
 
   func copyLink(_ url: URL, isPrivate: Bool) {
-    LinkPasteboard.copy(url, isPrivate: isPrivate)
-    model?.toasts.show(.copiedLink())
+    guard let model else { return }
+    LinkPasteboard.copy(model.core.cleanLink(url), isPrivate: isPrivate)
+    model.toasts.show(.copiedLink())
   }
 
   func share(_ url: URL) {

@@ -5898,6 +5898,38 @@ test("the hosted keyboard check rejects each way a window can drop typing or los
   assert.equal(broken("observers", "this.host.window_activation_changed();\n                crate::keybindings", "crate::keybindings", "browser").length, 1);
 });
 
+const powerReadProblems = (files) => [...files].flatMap(([path, text]) => {
+  const source = production(text).split("#[cfg(test)]\n#[test]")[0];
+  if (path === "crates/ardia-app/src/system_state/mod.rs") {
+    const uses = source.match(/\bplatform::read\b/g) ?? [];
+    const queued = source.includes("hub.start_with(platform::start_notifications, platform::read);");
+    const onWorker = /thread_under\("ardia-power-read", counting, move \|\| \{\s*ardia_platform::scheduling::ThreadRole::Utility\.apply\(\);\s*self\.read_power_while_asked\(\);/.test(source)
+      && (source.match(/\bread_power_while_asked\(/g) ?? []).length === 2;
+    const callers = source.match(/\.refresh_with\(/g) ?? [];
+    return uses.length === 1 && queued && onWorker && callers.length === 1 ? [] : [`${path}: only the worker start_with spawns may read the power state`];
+  }
+  const bare = path.startsWith("crates/ardia-app/src/system_state/")
+    ? (path.endsWith("/macos.rs") ? source.replace(/refresh_with\(read\)/g, "") : source).match(/(?<!fn )\bread(?:\(\)|\))/g)
+    : source.match(/\bsystem_state::(?:platform::)?read\b/g);
+  return (bare ?? []).map((use) => `${path}: ${use} can wait for the battery driver on the caller's thread; use system_state::current_for`);
+});
+
+test("only a worker asks the battery driver for the power state", () => {
+  const files = new Map(rust("crates/ardia-app/src").map((path) => [path.replaceAll("\\", "/"), read(path)]));
+  assert.ok(files.has("crates/ardia-app/src/system_state/mod.rs"));
+  assert.deepEqual(powerReadProblems(files), []);
+  const broken = (path, from, to) => {
+    const text = files.get(path);
+    assert.ok(text.includes(from), `${path} has ${from}`);
+    return powerReadProblems(new Map([[path, text.replace(from, to)]]));
+  };
+  assert.equal(broken("crates/ardia-app/src/system_state/mod.rs", "WatchHub::new(read_memory_now())", "WatchHub::new(platform::read())").length, 1);
+  assert.equal(broken("crates/ardia-app/src/system_state/mod.rs", "let notified = register();", "let notified = register();\n            self.refresh_with(&reader);").length, 1);
+  assert.equal(broken("crates/ardia-app/src/system_state/windows.rs", "arm_memory_wait(wait, read_memory_pressure_only())", "arm_memory_wait(wait, read().memory_pressure)").length, 1);
+  assert.equal(broken("crates/ardia-app/src/system_state/windows.rs", "hub.ask_for_power();", "hub.refresh_with(read);").length, 1);
+  assert.equal(broken("crates/ardia-app/src/telemetry_events.rs", "crate::system_state::current_for(false)", "crate::system_state::read()").length, 1);
+});
+
 test("every parking queue the watchdog ages holds an ardia_profile gate for each waiter", () => {
   const holds = [
     ["crates/ardia-ui/src/omnibox/index.rs", "OmniboxIndex", /pending\.held\.get_or_insert_with\(\|\| hold\(Gate::OmniboxIndex\)\);/],

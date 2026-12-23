@@ -35,6 +35,7 @@ struct DuoTabRail: View {
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Tabs")
     .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: shown)
+    .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: frame.minY)
     .animation(Motion.fade, value: isCovered)
   }
 

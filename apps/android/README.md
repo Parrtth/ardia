@@ -90,6 +90,12 @@ field. The Mac Tabs widget and `ardia://mac-tabs` follow `ardia_sync_offered`. T
 `files/System/snapshot.json`. Sends the sheet couldn't finish stay in the `ardia-share-sends` preferences and retry
 when sync next connects, for up to a day. Expo's snapshot, queue and pinned page shortcuts carry over.
 
+## Copied and shared links
+
+`copyLink`, `shareLink` and the tab export in `ui/` drop trackers with the core's `cleanUrl`, the desktop's rule. If the
+core can't load, the link goes out as it is. `conventions.test.mjs` lists every place that writes to the clipboard or
+share sheet on both phones and fails on a new one.
+
 ## Release
 
 Two distribution targets share `com.ardia.browser.android` and disable debug builds and debug signing:

@@ -495,10 +495,16 @@ SLOT
     rm -f "$run/chunk"
   }
   end=$((SECONDS + timeout))
+  ticks=0
   while [ ! -e "$run/status" ] && [ "$SECONDS" -lt "$end" ]; do
     pump
     [ "$(ps -o ppid= -p $$ | tr -d ' ')" = 1 ] && exit 0
-    sleep 1
+    if [ "$ticks" -lt 20 ]; then
+      sleep 0.05
+      ticks=$((ticks + 1))
+    else
+      sleep 1
+    fi
   done
   if [ -e "$run/status" ]; then
     pump

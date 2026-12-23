@@ -6256,7 +6256,8 @@ impl BrowserWindowView {
             ardia_telemetry::counts::count("linux_wayland_page_resize_waits_gave_up");
         }
         let control_platform = crate::window::caption_buttons::platform();
-        let maximized = window.is_maximized();
+        let maximized =
+            crate::window::caption_buttons::maximized_for_buttons(control_platform, window);
         let frame = layout.window_frame.with_full_screen(window.is_fullscreen());
         let peek_controls = layout
             .peek

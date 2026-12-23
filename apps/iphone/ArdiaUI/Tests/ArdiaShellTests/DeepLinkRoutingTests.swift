@@ -122,6 +122,7 @@ struct DeepLinkRoutingTests {
     #expect(model.isIncognito)
     try open("ardiarust://voice?sig=secret")
     #expect(model.shell.cover == .voiceSearch)
+    #expect(model.shell.search == nil)
     #expect(!model.isIncognito)
   }
 

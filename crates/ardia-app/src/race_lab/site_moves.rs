@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 use ardia_engine::mock_gate::HeldKind;
 use ardia_engine::{EngineEvent, EngineTabId, PageMessage};
 use ardia_state::Action;
-use ardia_state::TabId;
 use ardia_state::engines::tab_engine;
 use ardia_state::model::PageEngine;
 use ardia_state::settings::SettingsPatch;
+use ardia_state::windows::WindowKind;
+use ardia_state::{ProfileId, TabId};
 use serde_json::{Map, Value, json};
 
 use crate::coordinator::AppCoordinator;
@@ -1822,4 +1823,156 @@ fn site_moves_back_goes_off_at_once_when_the_last_page_opens_in_webkit() {
         heading_for(&lab, &tab),
         (LIST.into(), PageEngine::Webkit, false)
     );
+}
+
+fn in_webkit_after_two_pages(lab: &Lab) -> TabId {
+    let tab = after_two_pages(lab);
+    open_in_webkit(lab, &tab);
+    assert!(heading_for(lab, &tab).2);
+    tab
+}
+
+fn profile_of(lab: &Lab, tab: &TabId) -> ProfileId {
+    lab.state()
+        .tab(tab.as_str())
+        .expect("the tab")
+        .profile_id
+        .clone()
+}
+
+#[test]
+fn site_moves_clearing_the_history_for_any_range_drops_the_pages_back_remembers() {
+    for since in [None, Some(i64::MAX - 1)] {
+        let (_offered, lab) = webkit_lab(json!({}));
+        let tabs = [
+            in_webkit_after_two_pages(&lab),
+            in_webkit_after_two_pages(&lab),
+        ];
+        let clear = Action::ClearHistory {
+            profile: profile_of(&lab, &tabs[0]),
+            since,
+            until: i64::MAX - 1,
+        };
+        if since.is_some() {
+            lab.app.dispatch_quietly(clear);
+        } else {
+            lab.app.dispatch_action(clear).unwrap();
+        }
+        lab.settle();
+        for tab in &tabs {
+            assert_eq!(lab.app.engine_back_of(tab), None);
+            let (url, engine, shows_back) = heading_for(&lab, tab);
+            assert_eq!((url.as_str(), engine), (WATCH, PageEngine::Webkit));
+            assert!(!shows_back, "the button goes off at once");
+            assert!(!back(&lab, tab));
+        }
+    }
+}
+
+#[test]
+fn site_moves_deleting_history_pages_drops_only_those_from_back() {
+    let (_offered, lab) = webkit_lab(json!({}));
+    let tab = in_webkit_after_two_pages(&lab);
+    let profile = profile_of(&lab, &tab);
+    lab.app
+        .dispatch_action(Action::RemoveHistory {
+            profile: profile.clone(),
+            url: format!("{LIST}#another-part"),
+        })
+        .unwrap();
+    lab.settle();
+    assert_eq!(
+        lab.app.engine_back_of(&tab),
+        Some((PageEngine::Chromium, FIRST.into()))
+    );
+    assert!(heading_for(&lab, &tab).2);
+    lab.app.dispatch_quietly(Action::RemoveHistoryPages {
+        profile,
+        urls: vec![FIRST.into(), "https://unrelated.example/".into()],
+    });
+    lab.settle();
+    assert_eq!(lab.app.engine_back_of(&tab), None);
+    assert!(!heading_for(&lab, &tab).2);
+}
+
+fn kept_page_in(lab: &Lab, kind: WindowKind, profile: Option<ProfileId>) -> TabId {
+    let window = lab
+        .app
+        .dispatch_action(Action::OpenWindow {
+            kind,
+            profile,
+            url: Some(WATCH.into()),
+            frame: None,
+        })
+        .unwrap()
+        .window
+        .expect("a window");
+    lab.settle();
+    let tab = lab
+        .state()
+        .active_tab(window.as_str())
+        .expect("its tab")
+        .id
+        .clone();
+    lab.app
+        .bridge
+        .lock()
+        .webkit
+        .engine_back
+        .insert(tab.clone(), vec![(PageEngine::Chromium, LIST.into())]);
+    tab
+}
+
+#[test]
+fn site_moves_clearing_the_history_leaves_private_tabs_and_other_profiles_alone() {
+    let (_offered, lab) = webkit_lab(json!({}));
+    let work = lab
+        .app
+        .dispatch_action(Action::CreateProfile {
+            name: "Work".into(),
+            color: None,
+            icon: None,
+        })
+        .unwrap()
+        .profile
+        .expect("a profile");
+    let mut kept = vec![
+        in_webkit_after_two_pages(&lab),
+        kept_page_in(&lab, WindowKind::Main, Some(work)),
+        kept_page_in(&lab, WindowKind::Incognito, None),
+    ];
+    while let Some(cleared) = (!kept.is_empty()).then(|| kept.remove(0)) {
+        lab.app.dispatch_quietly(Action::ClearHistory {
+            profile: profile_of(&lab, &cleared),
+            since: None,
+            until: i64::MAX - 1,
+        });
+        lab.settle();
+        assert_eq!(lab.app.engine_back_of(&cleared), None);
+        for tab in &kept {
+            assert!(lab.app.engine_back_of(tab).is_some(), "another history");
+        }
+    }
+}
+
+#[test]
+fn site_moves_history_deleted_inside_chromium_drops_the_pages_back_remembers() {
+    let (_offered, lab) = webkit_lab(json!({}));
+    let tab = in_webkit_after_two_pages(&lab);
+    let deleted = |change: Value| ardia_engine::ServiceEvent {
+        topic: "history.changed".into(),
+        profile: Some("Default".into()),
+        off_the_record: false,
+        payload: json!({ "changes": [change] }),
+    };
+    lab.app
+        .engine_history_changed(&deleted(json!({ "kind": "deleted", "urls": [LIST] })));
+    assert_eq!(
+        lab.app.engine_back_of(&tab),
+        Some((PageEngine::Chromium, FIRST.into()))
+    );
+    lab.app
+        .engine_history_changed(&deleted(json!({ "kind": "deleted", "all": true })));
+    assert_eq!(lab.app.engine_back_of(&tab), None);
+    assert!(!heading_for(&lab, &tab).2);
 }

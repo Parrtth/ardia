@@ -48,7 +48,15 @@ runs:
           fi
           if [ "${RUNNER_OS:-}" = macOS ]; then
             if [ -d target/debug/build ]; then
-              find target/debug/build -maxdepth 4 -type d -path '*/out/*.dSYM' -prune -exec rm -rf {} + 2>/dev/null || true
+              shopt -s nullglob
+              dsyms=()
+              for d in target/debug/build/*/out/*.dSYM target/debug/build/*/*/out/*.dSYM; do
+                [ -d "$d" ] && [ ! -L "$d" ] && dsyms+=("$d")
+              done
+              shopt -u nullglob
+              if [ "${#dsyms[@]}" -gt 0 ]; then
+                rm -rf -- "${dsyms[@]}" 2>/dev/null || true
+              fi
             fi
           elif [ "${RUNNER_OS:-}" = Windows ]; then
             if [ -d target ]; then

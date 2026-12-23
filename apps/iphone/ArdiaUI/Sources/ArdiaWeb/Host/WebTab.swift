@@ -884,6 +884,7 @@ extension WebTab: WKNavigationDelegate {
     guard ResponseDownload.wanted(canShow: navigationResponse.canShowMIMEType, isMainFrame: navigationResponse.isForMainFrame, disposition: disposition) else {
       return .allow
     }
+    guard navigationResponse.isForMainFrame else { return .download }
     let canView = navigationResponse.canShowMIMEType
     let name = DownloadName.shown(suggested: navigationResponse.response.suggestedFilename, url: navigationResponse.response.url)
     let answer = await ask(.download(fileName: name, canView: canView), host: navigationResponse.response.url?.host() ?? state.barHost)
@@ -991,7 +992,12 @@ extension WebTab: WKNavigationDelegate {
   }
 
   public func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-    session?.downloads.track(download, isPrivate: isPrivate, site: isPrivate ? nil : state.barHost)
+    let host = navigationResponse.response.url?.host() ?? state.barHost
+    let confirm: DownloadCenter.Confirmation = { [weak self] name in
+      guard let self, case .accepted = await self.ask(.download(fileName: name, canView: false), host: host) else { return false }
+      return true
+    }
+    session?.downloads.track(download, isPrivate: isPrivate, site: isPrivate ? nil : state.barHost, confirm: navigationResponse.isForMainFrame ? nil : confirm)
   }
 
   public func webView(
@@ -1161,9 +1167,12 @@ extension WebTab: WKUIDelegate {
   private func downloadLinkedFile(_ url: URL) {
     guard let webView, NavigationPolicy.isWebPage(url) else { return }
     let name = DownloadName.shown(suggested: nil, url: url)
+    let referrer = DownloadReferrer.value(from: webView.url, to: url)
     handle(PageRequest(kind: .download(fileName: name, canView: false), host: url.host() ?? state.barHost) { [weak self, weak webView] answer in
       guard case .accepted = answer, let webView, let self else { return }
-      webView.startDownload(using: URLRequest(url: url)) { [weak self] download in
+      var request = URLRequest(url: url)
+      request.setValue(referrer, forHTTPHeaderField: "Referer")
+      webView.startDownload(using: request) { [weak self] download in
         guard let self else { return }
         self.session?.downloads.track(download, isPrivate: self.isPrivate, site: self.isPrivate ? nil : self.state.barHost)
       }

@@ -17,6 +17,7 @@ nonisolated public enum SettingsKey: String, CaseIterable, Sendable {
   case pageCornerRadius = "browsing.pageCornerRadius"
   case searchSuggestions = "browsing.searchSuggestions"
   case searchEngine = "browsing.searchEngine"
+  case autoOpenSearch = "settings.autoOpenKeyboard"
   case collapseBottomBar = "settings.collapseBottomBar"
   case color = "settings.color"
   case customTheme = "settings.customTheme"
@@ -50,6 +51,7 @@ nonisolated public enum SettingsKey: String, CaseIterable, Sendable {
     case .pageCornerRadius: .number(16)
     case .searchSuggestions: .bool(true)
     case .searchEngine: .text("google")
+    case .autoOpenSearch: .bool(false)
     case .collapseBottomBar: .bool(true)
     case .color, .customTheme: .unset
     case .presetThemes: .text("{}")

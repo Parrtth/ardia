@@ -987,7 +987,7 @@ that was reported live still sends if it does end, so count `freeze_ongoing` = f
 dashboard's freeze count, freeze length and daily freezes do; its Freezes card keeps both, to show where a hang that
 never ended was stuck), `input_wait_ms`, `gc_ms`, `gc_count`, `heap_mb_floor`,
 `activity`, `js_activity` (main-thread freezes: the JS-only job alongside), `tabs_floor`, `windows`, `sync_on`, `layout`, `action_in_flight` (the journeys' pending new tab, switch,
-navigation or launch), `memory_pressure`, `thermal`, `on_battery`, `uptime`, `signature` (`sig_` and the FNV-1a, in hex, of the top three frames
+navigation or launch), `memory_pressure`, `thermal`, `on_battery` (left out until the battery has been read), `uptime`, `signature` (`sig_` and the FNV-1a, in hex, of the top three frames
 from our own images), `samples`, `leaf_samples`, `wait`, `cause`, `main_cpu_pct`, `machine_cpu_pct`, `page_ins`, `freeze_frames`, `freeze_late_frames` and `freeze_images` (`.agents/guides/symbolication.md`), and `freeze_system_cache` (the
 dyld shared cache UUID that `system` frames are offsets into, from its base, or null without a system frame). At most 5 a session and
 20 a UTC day, one per signature a day, counted in `freeze-sends.json` (the day, its send count and its signatures; apart from the 20-slot local ring, which wraps). The dashboard's Performance › Freezes card

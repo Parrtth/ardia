@@ -78,7 +78,7 @@ struct LinkMenu<Extra: View>: ViewModifier {
         }
         Button("Copy Link", systemImage: "link") { LibraryPasteboard.copy(url, app: app) }
         if let link {
-          ShareLink(item: link) { Label("Share", systemImage: "square.and.arrow.up") }
+          ShareLink(item: app.core.cleanLink(link).url) { Label("Share", systemImage: "square.and.arrow.up") }
         }
         extra
       } preview: {

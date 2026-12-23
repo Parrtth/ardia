@@ -3253,7 +3253,8 @@ test("rust-cache-save skips Windows-only target prune walk on macOS and overlaps
   assert.ok(existsSync(join(macDir, "target/debug/.fingerprint/pkg/invoked.timestamp")));
   assert.ok(existsSync(join(macDir, "target/debug/keep.pdb")));
   assert.match(prune.run, /-name deps -o -name \.fingerprint -o -name build/);
-  assert.match(prune.run, /find target\/debug\/build -maxdepth 4 /);
+  assert.doesNotMatch(prune.run, /find target\/debug\/build/);
+  assert.match(prune.run, /target\/debug\/build\/\*\/out\/\*\.dSYM target\/debug\/build\/\*\/\*\/out\/\*\.dSYM/);
   assert.equal(readFileSync(join(macDir, "target/gpui-metal-inputs.sha256"), "utf8"), "metal-ok");
   assert.equal(readFileSync(join(macDir, "target/gpui-source-times.json"), "utf8"), "times-ok");
 

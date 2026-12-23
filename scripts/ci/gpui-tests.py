@@ -481,20 +481,54 @@ LEGACY_ARTIFACT = re.compile(
 TEST_TARGETS = ("test-lib-", "test-bin-", "test-integration-test-")
 
 
+def default_features_enabled(metadata):
+    features = metadata.get("features") or {}
+    if "default" not in features:
+        return set()
+    enabled = {"default"}
+    pending = list(features["default"])
+    while pending:
+        name = pending.pop()
+        if name in enabled:
+            continue
+        enabled.add(name)
+        pending.extend(features.get(name, ()))
+    return enabled
+
+
 def workspace_executable_targets():
     declared = {}
     for package, metadata in workspace_packages().items():
+        defaults = default_features_enabled(metadata)
         stems = set()
         for target in metadata["targets"]:
             name = target["name"]
             if "test" in target["kind"]:
                 stems.add("test-integration-test-" + name)
             elif "bin" in target["kind"]:
-                stems.update(("bin-" + name, "test-bin-" + name))
-            else:
+                required = target.get("required-features") or ()
+                if set(required).issubset(defaults):
+                    stems.add("bin-" + name)
+                    if target.get("test") is not False:
+                        stems.add("test-bin-" + name)
+            elif target.get("test") is not False:
                 stems.add("test-lib-" + name)
         declared[package] = stems
     return declared
+
+
+def gated_workspace_bins(declared):
+    if not declared:
+        return set()
+    live_bins = {stem[4:] for stems in declared.values() for stem in stems if stem.startswith("bin-")}
+    gated = set()
+    for package, metadata in workspace_packages().items():
+        if package not in declared:
+            continue
+        for target in metadata["targets"]:
+            if "bin" in target["kind"] and target["name"] not in live_bins:
+                gated.add(target["name"])
+    return gated
 
 
 def cargo_units(directory, active, *, test_cache=False):
@@ -583,7 +617,76 @@ def hashed_cargo_output(unit, name, suffix):
     return folder / f"{name.replace('-', '_')}-{digest}{suffix}"
 
 
+def cargo_dep_info_paths(path, package_root, target_root_dir):
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if len(data) < 10:
+        return None
+    version = int.from_bytes(data[0:4], "little")
+    if version != 1 or data[4] != 0xFF or data[5] != 1:
+        return None
+    count = int.from_bytes(data[6:10], "little")
+    offset = 10
+    paths = []
+    for _ in range(count):
+        if offset + 5 > len(data):
+            return None
+        kind = data[offset]
+        length = int.from_bytes(data[offset + 1:offset + 5], "little")
+        offset += 5
+        if offset + length + 1 > len(data):
+            return None
+        try:
+            text = data[offset:offset + length].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        offset += length
+        checksum = data[offset]
+        offset += 1
+        if checksum != 0:
+            return None
+        if kind == 0:
+            if package_root is None:
+                continue
+            paths.append(package_root / text)
+        elif kind == 1:
+            paths.append(target_root_dir / text)
+        elif kind == 2:
+            paths.append(Path(text))
+        else:
+            return None
+    return paths
+
+
+def unit_compiled_inputs_stale(unit, key, package_roots, cutoff_ns):
+    directory, package, target, _, _ = key
+    folder = unit if unit.parent.name == ".fingerprint" else unit / "fingerprint"
+    dep_info = folder / f"dep-{target}"
+    stamp = folder / "invoked.timestamp"
+    if not (dep_info.is_file() and stamp.is_file()):
+        return False
+    try:
+        threshold = max(cutoff_ns, stamp.stat().st_mtime_ns)
+    except OSError:
+        return False
+    paths = cargo_dep_info_paths(dep_info, package_roots.get(package), directory.parent)
+    if not paths:
+        return False
+    for path in paths:
+        if not path.is_symlink():
+            try:
+                if path.stat().st_mtime_ns > threshold:
+                    return True
+            except OSError:
+                pass
+    return False
+
+
 def outdated_test_binaries(units, providers, current, active, declared):
+    if not declared:
+        return
     linked = {}
     for unit in current:
         (_, package, target, _, _), fingerprint, _ = units[unit]
@@ -592,6 +695,7 @@ def outdated_test_binaries(units, providers, current, active, declared):
             if library in active and library.is_file():
                 linked[fingerprint] = library.stat().st_mtime_ns
     referenced = {dep for _, _, deps in units.values() for dep in deps}
+    candidates = []
     for unit, (key, fingerprint, dependencies) in units.items():
         _, package, target, _, _ = key
         if unit in current or fingerprint in referenced or package not in declared or not target.startswith(TEST_TARGETS):
@@ -599,9 +703,40 @@ def outdated_test_binaries(units, providers, current, active, declared):
         name = next(target[len(prefix):] for prefix in TEST_TARGETS if target.startswith(prefix))
         binary = hashed_cargo_output(unit, name, ".exe" if sys.platform == "win32" else "")
         if binary.is_file() and not binary.is_symlink():
-            modified = binary.stat().st_mtime_ns
-            if any(linked.get(dep, 0) > modified for dep in dependencies):
-                yield unit
+            candidates.append((unit, key, dependencies, binary.stat().st_mtime_ns))
+    if not candidates:
+        return
+    package_roots = None
+    stale_dep_cache = {}
+
+    def dep_unit_stale(dep_unit, cutoff_ns):
+        cached = stale_dep_cache.get((dep_unit, cutoff_ns))
+        if cached is not None:
+            return cached
+        dep_key = units[dep_unit][0]
+        if dep_key[1] not in declared:
+            stale_dep_cache[(dep_unit, cutoff_ns)] = False
+            return False
+        nonlocal package_roots
+        if package_roots is None:
+            package_roots = {
+                pkg: Path(meta["manifest_path"]).parent for pkg, meta in workspace_packages().items()
+            }
+        result = unit_compiled_inputs_stale(dep_unit, dep_key, package_roots, cutoff_ns)
+        stale_dep_cache[(dep_unit, cutoff_ns)] = result
+        return result
+
+    for unit, key, dependencies, modified in candidates:
+        transitive = cargo_dependency_closure(units, providers, [unit]) - {unit}
+        if any(linked.get(dep, 0) > modified for dep in dependencies) or any(
+            linked.get(units[dep_unit][1], 0) > modified for dep_unit in transitive
+        ):
+            yield unit
+            continue
+        if dep_unit_stale(unit, modified) or any(
+            dep_unit not in current and dep_unit_stale(dep_unit, modified) for dep_unit in transitive
+        ):
+            yield unit
 
 
 def propagate_stale_dependencies(units, providers, current, reasons, variants):
@@ -627,8 +762,9 @@ def propagate_stale_dependencies(units, providers, current, reasons, variants):
                 pending.append(unit)
 
 
-def stale_cargo_units(directories, active, focused_packages=(), *, cutoff=None, complete_graph=False, test_cache=False):
-    declared = workspace_executable_targets() if test_cache else {}
+def stale_cargo_units(directories, active, focused_packages=(), *, cutoff=None, complete_graph=False, test_cache=False, declared=None):
+    if declared is None:
+        declared = workspace_executable_targets() if test_cache else {}
     units = {}
     variants = {}
     current = set()
@@ -683,9 +819,11 @@ def prune_stale_artifacts(active, directories=None, *, focused_packages=(), cuto
         return
     debug = target_root() / "debug"
     try:
+        target_dirs = directories or [debug]
+        declared = workspace_executable_targets() if test_cache else {}
         stale = stale_cargo_units(
-            directories or [debug], active, focused_packages, cutoff=cutoff, complete_graph=complete_graph,
-            test_cache=test_cache,
+            target_dirs, active, focused_packages, cutoff=cutoff, complete_graph=complete_graph,
+            test_cache=test_cache, declared=declared,
         )
         removed = Counter()
 
@@ -698,14 +836,33 @@ def prune_stale_artifacts(active, directories=None, *, focused_packages=(), cuto
             shutil.rmtree(path)
 
         legacy = {}
+        deleted_bins = set()
         for unit, reason in stale.items():
             if unit.parent.name == ".fingerprint":
                 directory = unit.parent.parent
+                if reason == "deleted targets":
+                    for marker in unit.glob("bin-*.json"):
+                        deleted_bins.add((directory, marker.stem[4:]))
                 legacy.setdefault(directory / "deps", {})[unit.name.rsplit("-", 1)[1]] = reason
                 build = directory / "build" / unit.name
                 if build.is_dir() and build.resolve() == build:
                     remove_tree(build, reason)
+            else:
+                if reason == "deleted targets" and unit.parent.parent.name == "build":
+                    directory = unit.parent.parent.parent
+                    for marker in (unit / "fingerprint").glob("bin-*.json"):
+                        deleted_bins.add((directory, marker.stem[4:]))
             remove_tree(unit, reason)
+        if test_cache and not complete_graph and cutoff is None:
+            for name in gated_workspace_bins(declared):
+                for directory in target_dirs:
+                    deleted_bins.add((directory, name))
+        for directory, name in deleted_bins:
+            for candidate in (directory / name, directory / f"{name}.exe"):
+                if candidate not in active and candidate.is_file() and not candidate.is_symlink():
+                    if test_cache:
+                        removed["deleted targets"] += candidate.stat().st_size
+                    candidate.unlink()
         for deps, hashes in legacy.items():
             if not deps.is_dir() or deps.resolve() != deps:
                 continue

@@ -27,10 +27,18 @@ nonisolated func mobileDisplay(_ url: String) -> MobileDisplayUrl {
   displayUrl(url: url)
 }
 
+nonisolated func mobileCleanUrl(_ url: String) -> String {
+  cleanUrl(url: url)
+}
+
 nonisolated func mobileRulesPrefix() -> String {
   contentRulesPrefix()
 }
 
 nonisolated func mobileCoreVersion() -> String {
   coreVersion()
+}
+
+nonisolated func mobileMarkdownLink(title: String, url: String) -> String {
+  markdownLink(title: title, url: url)
 }

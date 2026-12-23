@@ -371,6 +371,14 @@ public nonisolated final class CoreRuntime: CoreServices, CoreNavigationServices
     CoreMapping.display(mobileDisplay(url))
   }
 
+  public func cleanUrl(_ url: String) -> String {
+    mobileCleanUrl(url)
+  }
+
+  public func markdownLink(title: String, url: String) -> String {
+    mobileMarkdownLink(title: title, url: url)
+  }
+
   public var tabsRevision: UInt64 {
     client?.tabs.revision() ?? 0
   }
