@@ -9,7 +9,9 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod macos {
     mod layout_cycle;
+    mod live_resize;
     mod native_hits;
+    mod page_lead;
     mod parked_window;
     mod renewed_layer;
 
@@ -178,8 +180,10 @@ mod macos {
         html_only_clipboard_reads_as_plain_text_on_the_main_thread,
     ];
 
+    const LAST_RUNS: &[Check] = checks![page_lead = page_lead::run, live_resize = live_resize::run];
+
     fn run_only(wanted: &str) {
-        let all = [OWN_THREAD_CHECKS, FIRST_CHECKS, LATER_CHECKS].concat();
+        let all = [OWN_THREAD_CHECKS, FIRST_CHECKS, LATER_CHECKS, LAST_RUNS].concat();
         let mut ran = Vec::new();
         for (name, check) in &all {
             if !wanted.is_empty() && name.contains(wanted) && !ran.contains(name) {
@@ -328,6 +332,7 @@ mod macos {
             refused.join().expect("the refused-link worker finished");
             parked.join().expect("the parked-window worker finished");
         });
+        LAST_RUNS.iter().for_each(|(_, check)| check());
         println!("attached_macos: all checks passed");
     }
 

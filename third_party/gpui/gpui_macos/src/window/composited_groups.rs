@@ -11,7 +11,7 @@ use gpui::{
     Bounds, CompositedGroup, DevicePixels, GlassClip, GlassHole, LiquidGlassRegion,
     LiquidGlassStyle, Rgba, ScaledPixels, Size,
 };
-use gpui_apple::metal_renderer::DrawablesInUse;
+use gpui_apple::metal_renderer::{DrawablesInUse, FrameTarget, MetalRenderer};
 use objc2::{
     class, msg_send,
     rc::Retained,
@@ -21,7 +21,7 @@ use objc2_app_kit::{NSView, NSWindowOrderingMode};
 use objc2_core_graphics::{CGMutablePath, CGPath};
 use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
 use objc2_metal::{MTLPixelFormat, MTLTexture};
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::CAMetalLayer;
 use std::{cell::Cell, ptr, sync::OnceLock, time::Instant};
 
 const COMPOSITED_DRAWABLES: usize = 3;
@@ -136,8 +136,9 @@ impl Prepared {
 pub(super) struct GroupLayer {
     group: PreparedGroup,
     in_use: DrawablesInUse,
-    format: MTLPixelFormat,
-    request: FrameRequest,
+    layer: Retained<CAMetalLayer>,
+    surface: Option<FrameTarget>,
+    request: Option<FrameRequest>,
     deadline: Instant,
 }
 
@@ -639,6 +640,7 @@ impl CompositedLayer {
         host: &NSView,
         below: &NSView,
         reorder: bool,
+        prefetches: bool,
     ) {
         if reorder
             || unsafe { self.container.superview() }
@@ -732,10 +734,11 @@ impl CompositedLayer {
         if self.container.alphaValue() != placement.alpha {
             self.container.setAlphaValue(placement.alpha);
         }
-        if self
-            .applied
-            .as_ref()
-            .is_some_and(|old| old.frame != placement.frame)
+        if prefetches
+            && self
+                .applied
+                .as_ref()
+                .is_some_and(|old| old.frame != placement.frame)
             && self.in_use.has_free_drawable(COMPOSITED_DRAWABLES)
         {
             self.acquisition.prefetch(&self.layer);
@@ -870,6 +873,7 @@ impl ShownSurfaces {
 #[derive(Default)]
 pub(super) struct CompositedHost {
     pub(super) surfaces: ShownSurfaces,
+    resizes_with_surfaces: bool,
     deadline: Cell<Option<Instant>>,
     incoming: Cell<Vec<CompositedLayer>>,
     layers: Vec<CompositedLayer>,
@@ -1015,7 +1019,9 @@ impl CompositedHost {
         like: &CAMetalLayer,
         scale_factor: f64,
         window: Size<DevicePixels>,
+        renderer: Option<&MetalRenderer>,
     ) -> Vec<GroupLayer> {
+        self.resizes_with_surfaces = renderer.is_some();
         self.layers.append(self.incoming.get_mut());
         let deadline = self
             .deadline
@@ -1066,18 +1072,23 @@ impl CompositedHost {
                 if layer.contentsScale() != scale_factor {
                     layer.setContentsScale(scale_factor);
                 }
-                if !surface.in_use.has_free_drawable(COMPOSITED_DRAWABLES) {
+                let target = renderer.and_then(|renderer| renderer.surface_for(layer));
+                let request = if target.is_some() {
+                    None
+                } else if surface.in_use.has_free_drawable(COMPOSITED_DRAWABLES) {
+                    Some(surface.acquisition.frame_request(layer)?)
+                } else {
                     surface.acquisition.cancel_prefetch();
                     return None;
-                }
-                let request = surface.acquisition.frame_request(layer)?;
+                };
                 Some(GroupLayer {
                     group: PreparedGroup {
                         group: group.clone(),
                         pixels,
                     },
+                    layer: layer.clone(),
+                    surface: target,
                     request,
-                    format: layer.pixelFormat(),
                     deadline,
                     in_use: surface.in_use.clone(),
                 })
@@ -1110,7 +1121,8 @@ impl CompositedHost {
             let anchor = previous
                 .as_ref()
                 .map_or(gpui_view, |(_, view): &(u64, Retained<NSView>)| &**view);
-            layer.place(placement.clone(), host, anchor, reorder);
+            let prefetches = !self.resizes_with_surfaces;
+            layer.place(placement.clone(), host, anchor, reorder, prefetches);
             previous = Some((layer.key, layer.container.clone()));
         }
         self.layers
@@ -1176,17 +1188,19 @@ pub(super) fn prepare(
     let mut prepared = Prepared::none();
     for GroupLayer {
         group,
-        request,
-        format,
-        deadline,
         in_use,
+        layer,
+        surface,
+        request,
+        deadline,
     } in layers
     {
-        let Some(drawable) = request.drawable(deadline) else {
+        let Some(FrameTarget { texture, drawable }) =
+            surface.or_else(|| Some(request?.drawable(deadline)?.into()))
+        else {
             continue;
         };
-        let texture = drawable.texture();
-        if !drawable_fits(&texture, group.pixels, format) {
+        if !drawable_fits(&texture, group.pixels, layer.pixelFormat()) {
             continue;
         }
         prepared
@@ -1194,6 +1208,7 @@ pub(super) fn prepare(
             .push(gpui_apple::metal_renderer::CompositedTarget {
                 index: group.group.index,
                 origin: [group.pixels.x as f32, group.pixels.y as f32],
+                layer,
                 drawable,
                 texture,
                 lease: in_use.lease(),
@@ -1418,7 +1433,7 @@ mod tests {
         assert!(composited.layers.is_empty());
         let warming = composited.incoming.get_mut()[0].layer.clone();
         composited.prefetch(std::slice::from_ref(&group), &like);
-        let prepared = composited.layers_for(std::slice::from_ref(&group), &like, 2., window);
+        let prepared = composited.layers_for(std::slice::from_ref(&group), &like, 2., window, None);
         assert!(composited.incoming.get_mut().is_empty());
         assert!(std::ptr::eq(&*warming, &*composited.layers[0].layer));
         let groups = prepared
@@ -1435,7 +1450,7 @@ mod tests {
         drop(composited.place(&shown, &host, &gpui_view));
         assert_eq!(composited.placed_keys(), vec![7]);
         let planned_before_the_next_fade = composited.preparations();
-        composited.layers_for(std::slice::from_ref(&group), &like, 2., window);
+        composited.layers_for(std::slice::from_ref(&group), &like, 2., window, None);
         let without = CompositedLayout {
             planned_after: planned_before_the_next_fade,
             ..CompositedLayout::default()
@@ -1498,6 +1513,7 @@ mod tests {
                 &like,
                 2.,
                 size(DevicePixels(800), DevicePixels(600)),
+                None,
             )
             .into_iter()
             .map(|layer| layer.group)
@@ -1608,6 +1624,7 @@ mod tests {
                 &like,
                 2.,
                 size(DevicePixels(800), DevicePixels(600)),
+                None,
             )
             .into_iter()
             .map(|layer| layer.group)
@@ -1763,6 +1780,7 @@ mod tests {
                 &like,
                 2.,
                 size(DevicePixels(800), DevicePixels(600)),
+                None,
             )
             .into_iter()
             .map(|layer| layer.group)
@@ -1817,6 +1835,7 @@ mod tests {
                 &like,
                 2.,
                 size(DevicePixels(800), DevicePixels(600)),
+                None,
             )
             .into_iter()
             .map(|layer| layer.group)
