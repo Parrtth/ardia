@@ -97,12 +97,12 @@ pub(super) enum NextMethod {
 }
 
 pub(super) unsafe fn patch_method(
-    window: &NSWindow,
+    object: &AnyObject,
     selector: Sel,
     make_imp: fn(NextMethod) -> Imp,
 ) -> bool {
     static PATCHED: Mutex<Vec<(&AnyClass, Sel)>> = Mutex::new(Vec::new());
-    let class: &'static AnyClass = unsafe { msg_send![window, class] };
+    let class: &'static AnyClass = unsafe { msg_send![object, class] };
     let mut patched = PATCHED.lock();
     if patched.contains(&(class, selector)) {
         return true;
