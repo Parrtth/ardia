@@ -1591,7 +1591,7 @@ impl MacWindowState {
         if let Some(effects) = &mut self.visual_effects {
             effects.invalidate_frames();
         }
-        self.deferred_presents.invalidate_geometry();
+        self.deferred_presents.size_changed();
         if let Some(drawable_size) = self.drawable_parking.resize(drawable_size)
             && (self.zoom_drawable_size.is_none()
                 || drawable_parking::layer_drawable_size(&self.renderer) != Some(drawable_size))

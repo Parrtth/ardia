@@ -417,6 +417,7 @@ fn a_resize_outside_a_drag_ignores_a_drawable_of_the_old_size() {
         &*dragged.window,
         &chrome_scene(&*dragged.window, Chrome::Titled)
     ));
+    gpui_macos::wait_for_last_frame(&*dragged.window).expect("the last frame renders");
 }
 
 fn a_slow_gpu_still_moves_the_chrome() {
@@ -483,6 +484,30 @@ fn a_drag_that_ends_on_a_stalled_gpu_shows_the_last_size_once_it_runs() {
     assert!(run_main_queue_until(
         || dragged.shows_its_size() && dragged.renderer("deferred_presents_pending") == 0
     ));
+}
+
+fn a_window_that_restarts_on_a_stalled_gpu_draws_its_next_step() {
+    let platform = MacPlatform::new_attached();
+    let host = display_link_host();
+    let (window, _) = open_hosted(&platform, 178, &host, None);
+    set_host_visible(&host, true);
+    let ns_window = Retained::as_ptr(&host).cast_mut();
+    let dragged = Dragged::new(window.into(), ns_window, Chrome::Titled);
+    let stall = gpui_macos::stall_gpu_queue(&*dragged.window).expect("a stalled GPU queue");
+    dragged.set_live(true);
+    assert_eq!(dragged.step(5., 3.).frames, 1);
+    assert_eq!(dragged.step(5., 3.).frames, 0);
+    assert!(dragged.window.recover_frame_source());
+    assert_eq!(
+        dragged.step(5., 3.).frames,
+        1,
+        "a restarted window still waits for the GPU that stalled it"
+    );
+    stall.release();
+    dragged.set_live(false);
+    assert!(run_main_queue_until(|| dragged.shows_its_size()));
+    set_host_visible(&host, false);
+    let _: () = unsafe { msg_send![&*host, close] };
 }
 
 fn the_end_of_a_drag_draws_a_step_that_never_was() {
@@ -574,6 +599,7 @@ pub(super) fn run() {
     a_slow_gpu_still_moves_the_chrome();
     a_stalled_gpu_holds_one_step_and_the_next_shows_it_late();
     a_drag_that_ends_on_a_stalled_gpu_shows_the_last_size_once_it_runs();
+    a_window_that_restarts_on_a_stalled_gpu_draws_its_next_step();
     the_end_of_a_drag_draws_a_step_that_never_was();
     a_drag_that_starts_under_a_display_link_shows_its_first_step();
     a_hidden_window_resizes_without_a_surface();
