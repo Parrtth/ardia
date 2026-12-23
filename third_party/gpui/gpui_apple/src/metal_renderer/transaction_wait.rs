@@ -53,8 +53,8 @@ impl LastResizeStep {
         );
     }
 
-    pub(super) fn forget(&self) {
-        self.0.store(0, Ordering::Release);
+    pub(super) fn forget(&mut self) {
+        *self = Self::default();
     }
 
     pub(super) fn budget_for_next(&self) -> Duration {
@@ -200,10 +200,12 @@ mod tests {
 
     #[test]
     fn a_new_drag_forgets_how_long_the_last_one_took() {
-        let steps = LastResizeStep::default();
+        let mut steps = LastResizeStep::default();
         drag(&steps, Duration::from_millis(70));
         assert_eq!(steps.budget_for_next(), Duration::ZERO);
+        let unfinished = steps.clone();
         steps.forget();
+        unfinished.completed_in(Duration::from_millis(70));
         assert_eq!(steps.budget_for_next(), SHORTEST_RESIZE_WAIT);
     }
 }

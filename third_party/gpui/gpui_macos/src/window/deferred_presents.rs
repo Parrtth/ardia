@@ -80,7 +80,7 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
             || self.pending.iter().any(|(_, layout)| matches(layout))
     }
 
-    pub(super) fn invalidate_geometry(&mut self) {
+    pub(super) fn size_changed(&mut self) {
         while let Some((present, layout)) = self.pending.pop_front() {
             if present.is_resize_step() {
                 self.drop_late_step();
@@ -91,6 +91,11 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
             }
             self.carry(layout);
         }
+    }
+
+    pub(super) fn invalidate_geometry(&mut self) {
+        self.size_changed();
+        self.drop_late_step();
     }
 
     pub(super) fn holds_resize_step(&self) -> bool {
@@ -203,7 +208,6 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
 
     pub(super) fn supersede_all(&mut self, layout: L) -> L {
         self.invalidate_geometry();
-        self.drop_late_step();
         self.with_carried(layout)
     }
 
@@ -490,7 +494,7 @@ mod tests {
         let mut queue = DeferredPresents::default();
         let newer = frames.pop().expect("the newer frame");
         queue.push(frames.pop().expect("the resize step"), Placements(vec![1]));
-        queue.invalidate_geometry();
+        queue.size_changed();
         assert!(queue.holds_resize_step() && queue.is_empty());
         assert_eq!(queue.waiting(), 1);
         assert!(queue.take_late_step().is_none(), "the GPU still has it");
@@ -521,7 +525,7 @@ mod tests {
             let mut queue = DeferredPresents::default();
             let newer = frames.pop().expect("the newer frame");
             queue.push(frames.pop().expect("the resize step"), Placements(vec![1]));
-            queue.invalidate_geometry();
+            queue.size_changed();
             readies[0].set(true);
             if ready {
                 queue.push(newer, Placements(vec![2]));
@@ -847,7 +851,7 @@ mod tests {
         fn step(&mut self, event: u32) {
             match event {
                 0 => {
-                    self.queue.invalidate_geometry();
+                    self.queue.size_changed();
                     self.size_owed = true;
                     if let Some(step) = self.queue.take_late_step() {
                         step.present();

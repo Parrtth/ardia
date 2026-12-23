@@ -1997,7 +1997,7 @@ impl MetalRenderer {
     }
 
     #[allow(missing_docs)]
-    pub fn forget_last_resize_step(&self) {
+    pub fn forget_last_resize_step(&mut self) {
         self.last_resize_step.forget();
     }
 
