@@ -15,6 +15,9 @@ use std::{
 pub(super) trait Pending {
     fn is_ready(&self) -> bool;
     fn is_stale(&self) -> bool;
+    fn is_resize_step(&self) -> bool {
+        false
+    }
 }
 
 pub(super) trait Supersedes {
@@ -29,10 +32,15 @@ impl Pending for DeferredPresent {
     fn is_stale(&self) -> bool {
         DeferredPresent::is_stale(self)
     }
+
+    fn is_resize_step(&self) -> bool {
+        DeferredPresent::is_resize_step(self)
+    }
 }
 
 pub(super) struct DeferredPresents<P, L> {
     pending: VecDeque<(P, L)>,
+    late_step: Option<P>,
     carried: Option<L>,
     requested_replacement: bool,
     presented: u64,
@@ -43,6 +51,7 @@ impl<P, L> Default for DeferredPresents<P, L> {
     fn default() -> Self {
         Self {
             pending: VecDeque::new(),
+            late_step: None,
             carried: None,
             requested_replacement: false,
             presented: 0,
@@ -67,10 +76,40 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
 
     pub(super) fn invalidate_geometry(&mut self) {
         while let Some((present, layout)) = self.pending.pop_front() {
-            drop(present);
+            if present.is_resize_step() {
+                self.drop_late_step();
+                self.late_step = Some(present);
+            } else {
+                drop(present);
+                self.superseded += 1;
+            }
             self.carry(layout);
-            self.superseded += 1;
         }
+    }
+
+    pub(super) fn holds_resize_step(&self) -> bool {
+        self.late_step.is_some()
+            || self
+                .pending
+                .iter()
+                .any(|(present, _)| present.is_resize_step())
+    }
+
+    pub(super) fn take_late_step(&mut self) -> Option<P> {
+        let step = self
+            .late_step
+            .take_if(|step| step.is_ready() || step.is_stale())?;
+        if step.is_stale() {
+            self.superseded += 1;
+            return None;
+        }
+        self.presented += 1;
+        self.requested_replacement = false;
+        Some(step)
+    }
+
+    pub(super) fn drop_late_step(&mut self) {
+        self.superseded += u64::from(self.late_step.take().is_some());
     }
 
     pub(super) fn release_stale(&mut self) {
@@ -104,6 +143,7 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
 
     fn needs_replacement(&mut self) -> bool {
         self.pending.is_empty()
+            && self.late_step.is_none()
             && self.carried.is_some()
             && !mem::replace(&mut self.requested_replacement, true)
     }
@@ -118,6 +158,10 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
 
     pub(super) fn len(&self) -> usize {
         self.pending.len()
+    }
+
+    pub(super) fn waiting(&self) -> usize {
+        self.pending.len() + usize::from(self.late_step.is_some())
     }
 
     pub(super) fn presented(&self) -> u64 {
@@ -146,17 +190,20 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
             self.superseded += 1;
         }
         self.presented += 1;
+        self.drop_late_step();
         let layout = self.with_carried(layout);
         Some((present, layout))
     }
 
     pub(super) fn supersede_all(&mut self, layout: L) -> L {
         self.invalidate_geometry();
+        self.drop_late_step();
         self.with_carried(layout)
     }
 
     pub(super) fn clear(&mut self) {
         self.pending.clear();
+        self.late_step = None;
         self.carried = None;
         self.requested_replacement = false;
     }
@@ -253,6 +300,12 @@ extern "C" fn present_before_waiting(
     }
 }
 
+pub(super) fn present_late_step(state: &mut MacWindowState) {
+    if let Some(step) = state.deferred_presents.take_late_step() {
+        super::liquid_glass::with_disabled_actions(|| step.present());
+    }
+}
+
 fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
     if layout_writes::in_layout_or_display_callback() {
         super::after_window_callbacks(window_state, schedule_ready);
@@ -260,6 +313,7 @@ fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
     }
     let mut lock = window_state.lock();
     let Some((present, mut layout)) = lock.deferred_presents.take_ready() else {
+        present_late_step(&mut lock);
         if lock.deferred_presents.needs_replacement()
             && !lock.closed.load(std::sync::atomic::Ordering::Acquire)
             && lock.commit_request.request()
@@ -343,6 +397,7 @@ mod tests {
         ready: Rc<Cell<bool>>,
         stale: Rc<Cell<bool>>,
         presented: Rc<Cell<Vec<u32>>>,
+        resize_step: bool,
     }
 
     impl Frame {
@@ -360,6 +415,10 @@ mod tests {
 
         fn is_stale(&self) -> bool {
             self.stale.get()
+        }
+
+        fn is_resize_step(&self) -> bool {
+            self.resize_step
         }
     }
 
@@ -390,6 +449,7 @@ mod tests {
                 ready: ready.clone(),
                 stale: Rc::new(Cell::new(false)),
                 presented: presented.clone(),
+                resize_step: false,
             })
             .collect();
         (frames, readies, presented)
@@ -411,6 +471,62 @@ mod tests {
             queue.supersede_all(Placements(vec![3])),
             Placements(vec![1, 2, 3])
         );
+    }
+
+    #[test]
+    fn a_resize_step_the_gpu_finishes_late_shows_its_picture_and_hands_its_layout_on() {
+        let (mut frames, readies, presented) = frames(2);
+        frames[0].resize_step = true;
+        let mut queue = DeferredPresents::default();
+        let newer = frames.pop().expect("the newer frame");
+        queue.push(frames.pop().expect("the resize step"), Placements(vec![1]));
+        queue.invalidate_geometry();
+        assert!(queue.holds_resize_step() && queue.is_empty());
+        assert_eq!(queue.waiting(), 1);
+        assert!(queue.take_late_step().is_none(), "the GPU still has it");
+        assert!(!queue.needs_replacement());
+        readies[0].set(true);
+        assert!(queue.take_ready().is_none(), "its layout is out of date");
+        queue
+            .take_late_step()
+            .expect("the picture, one step late")
+            .present();
+        assert!(!queue.holds_resize_step());
+        assert_eq!(queue.waiting(), 0);
+        assert!(queue.needs_replacement(), "the last size is still to draw");
+        queue.push(newer, Placements(vec![2]));
+        readies[1].set(true);
+        let (frame, layout) = queue.take_ready().expect("the last size");
+        assert_eq!(layout, Placements(vec![1, 2]));
+        frame.present();
+        assert_eq!(presented.take(), vec![1, 2]);
+        assert_eq!((queue.presented(), queue.superseded()), (2, 0));
+    }
+
+    #[test]
+    fn a_newer_picture_drops_a_late_resize_step() {
+        for ready in [false, true] {
+            let (mut frames, readies, presented) = frames(2);
+            frames[0].resize_step = true;
+            let mut queue = DeferredPresents::default();
+            let newer = frames.pop().expect("the newer frame");
+            queue.push(frames.pop().expect("the resize step"), Placements(vec![1]));
+            queue.invalidate_geometry();
+            readies[0].set(true);
+            if ready {
+                queue.push(newer, Placements(vec![2]));
+                readies[1].set(true);
+                queue.take_ready().expect("the newer frame").0.present();
+            } else {
+                assert_eq!(
+                    queue.supersede_all(Placements(vec![2])),
+                    Placements(vec![1, 2])
+                );
+            }
+            assert!(queue.take_late_step().is_none());
+            assert_eq!(presented.take(), if ready { vec![2] } else { vec![] });
+            assert_eq!(queue.superseded(), 1);
+        }
     }
 
     #[test]
@@ -585,6 +701,7 @@ mod tests {
                         ready: ready.clone(),
                         stale: stale.clone(),
                         presented: self.presented.clone(),
+                        resize_step: false,
                     },
                     layout,
                 );
@@ -657,6 +774,130 @@ mod tests {
         fn settle(&mut self) {
             while self.finish_gpu(false) {}
             self.serve_replacement();
+        }
+    }
+
+    #[derive(Default)]
+    struct ResizedWindow {
+        queue: DeferredPresents<Frame, Placements>,
+        on_gpu: VecDeque<(Rc<Cell<bool>>, Rc<Cell<bool>>, bool)>,
+        presented: Presented,
+        drawn: u32,
+        placed: u32,
+        size_owed: bool,
+    }
+
+    impl ResizedWindow {
+        fn draw(&mut self) {
+            if self.queue.holds_resize_step() || self.queue.len() >= 2 {
+                return;
+            }
+            self.drawn += 1;
+            let resize_step = std::mem::take(&mut self.size_owed);
+            let ready = Rc::new(Cell::new(false));
+            let stale = Rc::new(Cell::new(false));
+            self.on_gpu
+                .push_back((ready.clone(), stale.clone(), resize_step));
+            self.queue.push(
+                Frame {
+                    number: self.drawn,
+                    ready,
+                    stale,
+                    presented: self.presented.clone(),
+                    resize_step,
+                },
+                Placements(vec![self.drawn]),
+            );
+        }
+
+        fn finish_gpu(&mut self, failed: bool) {
+            if let Some((ready, stale, _)) = self.on_gpu.pop_front() {
+                let outcome = if failed { stale } else { ready };
+                outcome.set(true);
+            }
+        }
+
+        fn idle(&mut self) {
+            if let Some((frame, layout)) = self.queue.take_ready() {
+                frame.present();
+                self.placed = layout.0.into_iter().max().unwrap_or(self.placed);
+                return;
+            }
+            if let Some(step) = self.queue.take_late_step() {
+                step.present();
+            }
+            if self.queue.needs_replacement() {
+                self.draw();
+            }
+        }
+
+        fn step(&mut self, event: u32) {
+            match event {
+                0 => {
+                    self.queue.invalidate_geometry();
+                    self.size_owed = true;
+                    if let Some(step) = self.queue.take_late_step() {
+                        step.present();
+                    }
+                    self.draw();
+                }
+                1 => self.draw(),
+                2 => self.finish_gpu(false),
+                3 => self.finish_gpu(true),
+                _ => self.idle(),
+            }
+        }
+
+        fn shown(&self) -> Vec<u32> {
+            let shown = self.presented.take();
+            self.presented.set(shown.clone());
+            shown
+        }
+    }
+
+    #[test]
+    fn a_resize_keeps_one_step_on_the_gpu_shows_what_it_finishes_and_ends_on_the_last_size() {
+        const EVENTS: u32 = 5;
+        const STEPS: u32 = 6;
+        for sequence in 0..EVENTS.pow(STEPS) {
+            let mut window = ResizedWindow::default();
+            let mut code = sequence;
+            let mut events = Vec::new();
+            for _ in 0..STEPS {
+                let event = code % EVENTS;
+                code /= EVENTS;
+                events.push(event);
+                window.step(event);
+                let steps = window.on_gpu.iter().filter(|(_, _, step)| *step).count();
+                assert!(steps <= 1, "{events:?} put {steps} steps on the GPU");
+            }
+            for _ in 0..4 {
+                while !window.on_gpu.is_empty() {
+                    window.finish_gpu(false);
+                    window.idle();
+                }
+                window.idle();
+                if window.size_owed {
+                    window.draw();
+                }
+            }
+            let shown = window.shown();
+            assert!(
+                shown.is_sorted_by(|older, newer| older < newer),
+                "{events:?} went back to an older picture: {shown:?}"
+            );
+            assert!(
+                !window.size_owed && !window.queue.holds_resize_step(),
+                "{events:?} still waits for the GPU"
+            );
+            if window.drawn > 0 && !events.contains(&3) {
+                assert!(!window.queue.holds_layouts(), "{events:?}");
+                assert_eq!(
+                    (shown.last(), window.placed),
+                    (Some(&window.drawn), window.drawn),
+                    "{events:?}"
+                );
+            }
         }
     }
 

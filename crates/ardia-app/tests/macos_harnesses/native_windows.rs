@@ -1,3 +1,6 @@
+#[path = "hidden_pages_live_resize.rs"]
+mod hidden_pages_live_resize;
+
 pub(crate) fn run() {
     std::process::exit(macos::run());
 }
@@ -1166,6 +1169,7 @@ mod macos {
         window_frames_released_on_close(&mut run);
         intro_cover(&mut run);
         hidden_page_shelves(&mut run);
+        super::hidden_pages_live_resize::check(&mut run);
 
         let _ = std::fs::remove_dir_all(&scratch);
         eprintln!("{} passed, {} failed", run.passed, run.failures.len());

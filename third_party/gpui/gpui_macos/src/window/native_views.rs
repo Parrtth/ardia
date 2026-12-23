@@ -44,6 +44,7 @@ use std::{
 };
 
 mod first_responder;
+mod lead;
 mod mesh;
 mod staging;
 mod warp_sheet;
@@ -162,6 +163,7 @@ struct AttachedView {
     corners: CornerShape,
     responder: Option<*const AnyObject>,
     warp: WarpState,
+    lead: lead::Lead,
     /// Keeps gestures over attached views reaching GPUI while any view is attached.
     _gesture_monitor: Option<Rc<GestureMonitor>>,
 }
@@ -1000,6 +1002,7 @@ fn register_attachment(
         corners: CornerShape::Square,
         responder: None,
         warp: WarpState::default(),
+        lead: Default::default(),
         _gesture_monitor: GestureMonitor::acquire(),
     };
     let mut lock = window_state.lock();
@@ -1030,6 +1033,10 @@ pub(crate) fn container_class() -> &'static AnyClass {
             decl.add_method(
                 sel!(performKeyEquivalent:),
                 container_perform_key_equivalent as extern "C" fn(_, Sel, *mut AnyObject) -> Bool,
+            );
+            decl.add_method(
+                sel!(resizeWithOldSuperviewSize:),
+                lead::resized_with_host as extern "C-unwind" fn(_, Sel, NSSize),
             );
         }
         staging::register(&mut decl);
@@ -1743,6 +1750,8 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
         .material_order
         .get_or_init(|| layout.material_order())
         .clone();
+    let [_, _, planned_width, planned_height] = layout.gpui_frame;
+    let planned_for = [planned_width, planned_height];
     let (native_window, gpui_view, placements, shown, glass, effects) = {
         let mut lock = window_state.lock();
         if !layout.placements.is_empty() {
@@ -1757,6 +1766,7 @@ fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layo
                 .find(|attached| attached.id == id)
             {
                 let had_transform = attached.placement.is_none_or(|old| old.layer.is_some());
+                attached.lead.placed(placement.as_ref(), planned_for);
                 attached.placement = placement;
                 attached.background = background;
                 attached.placed_while_away = !attached.is_in_container();
@@ -2858,6 +2868,7 @@ impl AttachedView {
 
     fn needs_placement(&self, placement: Option<Placement>) -> bool {
         self.placement != placement
+            || self.lead.is_ahead()
             || (self.warming && placement.is_none())
             || (self.placed_while_away && self.is_in_container())
     }
@@ -5248,6 +5259,7 @@ mod tests {
                 corners: CornerShape::Square,
                 responder: None,
                 warp: WarpState::default(),
+                lead: Default::default(),
                 _gesture_monitor: None,
             };
             assert!(attached.needs_placement(Some(windowed)));
@@ -5541,6 +5553,7 @@ mod tests {
                     corners: CornerShape::Square,
                     responder: None,
                     warp: WarpState::default(),
+                    lead: Default::default(),
                     _gesture_monitor: None,
                 }],
                 ..NativeViews::default()
@@ -5587,6 +5600,7 @@ mod tests {
                     corners: CornerShape::Square,
                     responder: None,
                     warp: WarpState::default(),
+                    lead: Default::default(),
                     _gesture_monitor: None,
                 }],
                 ..NativeViews::default()
@@ -5703,6 +5717,7 @@ mod tests {
                     corners: CornerShape::Square,
                     responder: None,
                     warp: WarpState::default(),
+                    lead: Default::default(),
                     _gesture_monitor: None,
                 }],
                 focused: Some(id(1)),

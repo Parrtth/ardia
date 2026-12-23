@@ -1,19 +1,124 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 
 use ardia_engine::{EngineTabId, EngineWindowId};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Bool};
-use objc2::{class, msg_send};
-use objc2_foundation::NSRect;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel};
+use objc2_app_kit::NSView;
+use objc2_foundation::{NSRect, NSSize};
 
 use crate::coordinator::AppCoordinator;
 
 const FILLS_SUPERVIEW: usize = 2 | 16;
 const FRAME_CHANGED: &str = "NSViewFrameDidChangeNotification";
+const MISSED_END_CHECK_SECONDS: f64 = 0.25;
 
-type ShelfEntry = (Weak<AnyObject>, Retained<AnyObject>);
+type ShelfEntry = (Weak<AnyObject>, Retained<Shelf>);
+
+#[derive(Clone, Copy)]
+struct Measured {
+    host: NSSize,
+    area: NSRect,
+}
+
+impl Measured {
+    fn area_in(self, host: NSSize) -> NSRect {
+        let grown = |length: f64, from: f64, to: f64| (length + to - from).max(0.0);
+        NSRect::new(
+            self.area.origin,
+            NSSize::new(
+                grown(self.area.size.width, self.host.width, host.width),
+                grown(self.area.size.height, self.host.height, host.height),
+            ),
+        )
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "ArdiaHiddenPageShelf"]
+    #[ivars = Cell<Option<Measured>>]
+    struct Shelf;
+
+    impl Shelf {
+        #[unsafe(method(resizeWithOldSuperviewSize:))]
+        fn host_resized(&self, old: NSSize) {
+            let measured = self.ivars().get();
+            if self.holds_still() {
+                if measured.is_none() {
+                    self.fit(Measured {
+                        host: old,
+                        area: self.frame(),
+                    });
+                }
+            } else if measured.is_some() {
+                self.catch_up();
+            } else {
+                let _: () = unsafe { msg_send![super(self), resizeWithOldSuperviewSize: old] };
+            }
+        }
+
+        #[unsafe(method(viewDidEndLiveResize))]
+        fn live_resize_ended(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), viewDidEndLiveResize];
+                let _: () =
+                    msg_send![class!(NSObject), cancelPreviousPerformRequestsWithTarget: self];
+            }
+            self.catch_up();
+        }
+
+        #[unsafe(method(ardiaCatchUp))]
+        fn end_may_be_missed(&self) {
+            self.catch_up();
+        }
+    }
+);
+
+impl Shelf {
+    fn holds_still(&self) -> bool {
+        self.inLiveResize() && self.window().is_some_and(|window| window.inLiveResize())
+    }
+
+    fn fit(&self, measured: Measured) {
+        if !self.holds_still() {
+            self.ivars().set(None);
+            self.place(measured.area);
+        } else if self.ivars().replace(Some(measured)).is_none() {
+            self.check_for_a_missed_end();
+        }
+    }
+
+    fn catch_up(&self) {
+        if self.holds_still() {
+            self.check_for_a_missed_end();
+        } else if let Some(measured) = self.ivars().take()
+            && let Some(host) = unsafe { self.superview() }
+        {
+            self.place(measured.area_in(host.bounds().size));
+        }
+    }
+
+    fn place(&self, area: NSRect) {
+        if self.frame() != area {
+            self.setFrame(area);
+        }
+    }
+
+    fn check_for_a_missed_end(&self) {
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(ardiaCatchUp),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: MISSED_END_CHECK_SECONDS
+            ];
+        }
+    }
+}
 
 #[derive(Default)]
 struct ShownSlots {
@@ -92,14 +197,11 @@ fn fit_shelf(host_key: usize) {
             .unwrap_or_default()
     });
     let host_bounds: NSRect = unsafe { msg_send![&*host, bounds] };
-    let Some(area) = page_area(host_bounds, &frames) else {
-        return;
-    };
-    unsafe {
-        let current: NSRect = msg_send![&*shelf, frame];
-        if current != area {
-            let _: () = msg_send![&*shelf, setFrame: area];
-        }
+    if let Some(area) = page_area(host_bounds, &frames) {
+        shelf.fit(Measured {
+            host: host_bounds.size,
+            area,
+        });
     }
 }
 
@@ -185,7 +287,7 @@ pub fn shelf_frame(host: *mut c_void) -> Option<NSRect> {
     })
 }
 
-fn shelf_in(host: *mut c_void) -> Option<Retained<AnyObject>> {
+fn shelf_in(host: *mut c_void) -> Option<Retained<Shelf>> {
     let host = host.cast::<AnyObject>();
     if host.is_null() {
         return None;
@@ -227,13 +329,14 @@ fn shelf_in(host: *mut c_void) -> Option<Retained<AnyObject>> {
             }
         }
     }
-    let shelf: Retained<AnyObject> = unsafe { msg_send![class!(NSView), new] };
-    unsafe {
+    let shelf = Shelf::alloc(MainThreadMarker::new()?).set_ivars(Cell::new(None));
+    let shelf: Retained<Shelf> = unsafe {
         let bounds: NSRect = msg_send![&*host_retained, bounds];
-        let _: () = msg_send![&*shelf, setFrame: bounds];
+        msg_send![super(shelf), initWithFrame: bounds]
+    };
+    unsafe {
         let _: () = msg_send![&*shelf, setAutoresizingMask: FILLS_SUPERVIEW];
         let _: () = msg_send![&*shelf, setHidden: Bool::YES];
-        let _: () = msg_send![&*host_retained, addSubview: &*shelf];
     }
     let weak_host = Weak::from_retained(&host_retained);
     SHELVES.with(|shelves| {
@@ -242,6 +345,9 @@ fn shelf_in(host: *mut c_void) -> Option<Retained<AnyObject>> {
             .insert(host_key, (weak_host, shelf.clone()));
     });
     fit_shelf(host_key);
+    unsafe {
+        let _: () = msg_send![&*host_retained, addSubview: &*shelf];
+    }
     Some(shelf)
 }
 
@@ -283,7 +389,7 @@ pub fn park(host: *mut c_void, tab: EngineTabId, page: *mut c_void, shown_first:
     {
         unsafe {
             let superview: *mut AnyObject = msg_send![&*old_page, superview];
-            if std::ptr::eq(superview, &*old_shelf) {
+            if std::ptr::eq(superview, Retained::as_ptr(&old_shelf).cast()) {
                 let _: () = msg_send![&*old_page, removeFromSuperview];
             }
         }
@@ -311,7 +417,7 @@ pub fn release_closed(still_bound: impl Fn(EngineTabId) -> bool) {
         };
         unsafe {
             let superview: *mut AnyObject = msg_send![&*page, superview];
-            if std::ptr::eq(superview, &*shelf) {
+            if std::ptr::eq(superview, Retained::as_ptr(&shelf).cast()) {
                 let _: () = msg_send![&*page, removeFromSuperview];
             }
         }
@@ -430,7 +536,7 @@ impl AppCoordinator {
 mod tests {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    use super::page_area;
+    use super::{Measured, page_area};
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
         NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
@@ -480,5 +586,20 @@ mod tests {
             page_area(window, &[rect(199.0, -20.0, 1200.0, 900.0)]),
             Some(rect(199.0, 0.0, 1081.0, 800.0))
         );
+    }
+
+    #[test]
+    fn a_measured_area_keeps_its_margins_in_a_window_of_another_size() {
+        let measured = Measured {
+            host: NSSize::new(1280.0, 800.0),
+            area: rect(199.0, 0.0, 1081.0, 741.0),
+        };
+        for (window, area) in [
+            ((1280.0, 800.0), rect(199.0, 0.0, 1081.0, 741.0)),
+            ((1500.0, 620.0), rect(199.0, 0.0, 1301.0, 561.0)),
+            ((150.0, 40.0), rect(199.0, 0.0, 0.0, 0.0)),
+        ] {
+            assert_eq!(measured.area_in(NSSize::new(window.0, window.1)), area);
+        }
     }
 }

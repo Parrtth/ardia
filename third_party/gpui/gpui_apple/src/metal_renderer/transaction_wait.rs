@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 #[allow(missing_docs)]
 pub fn is_standard_refresh_interval(interval: f64) -> bool {
@@ -22,6 +28,37 @@ pub(super) fn budget(
         Duration::from_millis(2)
     } else {
         Duration::from_millis(8)
+    }
+}
+
+const SHORTEST_RESIZE_WAIT: Duration = Duration::from_micros(16_667);
+const LONGEST_RESIZE_WAIT: Duration = Duration::from_millis(50);
+
+pub(super) fn resize_step_budget(last_step: Duration) -> Duration {
+    if last_step > LONGEST_RESIZE_WAIT {
+        Duration::ZERO
+    } else {
+        (last_step * 3 / 2).clamp(SHORTEST_RESIZE_WAIT, LONGEST_RESIZE_WAIT)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct LastResizeStep(Arc<AtomicU64>);
+
+impl LastResizeStep {
+    pub(super) fn completed_in(&self, time: Duration) {
+        self.0.store(
+            time.as_nanos().try_into().unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+    }
+
+    pub(super) fn forget(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+
+    pub(super) fn budget_for_next(&self) -> Duration {
+        resize_step_budget(Duration::from_nanos(self.0.load(Ordering::Acquire)))
     }
 }
 
@@ -129,11 +166,74 @@ mod tests {
             }
         }
     }
+
+    fn drag(steps: &LastResizeStep, gpu: Duration) -> Vec<(bool, Duration)> {
+        (0..6)
+            .map(|_| {
+                let budget = steps.budget_for_next();
+                steps.completed_in(gpu);
+                (gpu <= budget, gpu.min(budget))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_fast_gpu_shows_every_resize_step() {
+        let gpu = Duration::from_millis(2);
+        assert_eq!(drag(&LastResizeStep::default(), gpu), [(true, gpu); 6]);
+    }
+
+    #[test]
+    fn a_40_ms_gpu_shows_every_resize_step_after_the_first() {
+        let gpu = Duration::from_millis(40);
+        let steps = drag(&LastResizeStep::default(), gpu);
+        assert_eq!(steps[0], (false, SHORTEST_RESIZE_WAIT));
+        assert_eq!(steps[1..], [(true, gpu); 5]);
+    }
+
+    #[test]
+    fn a_70_ms_gpu_never_blocks_after_the_first_resize_step() {
+        let steps = drag(&LastResizeStep::default(), Duration::from_millis(70));
+        assert_eq!(steps[0], (false, SHORTEST_RESIZE_WAIT));
+        assert_eq!(steps[1..], [(false, Duration::ZERO); 5]);
+    }
+
+    #[test]
+    fn a_new_drag_forgets_how_long_the_last_one_took() {
+        let steps = LastResizeStep::default();
+        drag(&steps, Duration::from_millis(70));
+        assert_eq!(steps.budget_for_next(), Duration::ZERO);
+        steps.forget();
+        assert_eq!(steps.budget_for_next(), SHORTEST_RESIZE_WAIT);
+    }
 }
 
 #[cfg(any(test, kani))]
 mod verification {
     use super::*;
+
+    fn check_resize_step(last_step: Duration) {
+        let wait = resize_step_budget(last_step);
+        if last_step > Duration::from_millis(50) {
+            assert!(wait.is_zero());
+        } else {
+            assert!(wait >= last_step.max(Duration::from_micros(16_667)));
+            assert!(wait <= Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_resize_step_waits_as_long_as_the_last_one_took_and_never_past_50_ms() {
+        for micros in (0..100_000).step_by(50).chain([50_001, 10_000_000]) {
+            check_resize_step(Duration::from_micros(micros));
+        }
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    fn resize_step_wait() {
+        check_resize_step(Duration::from_micros(kani::any::<u32>().into()));
+    }
 
     fn check_handoff(defer: bool, early: bool, failed: bool) {
         let mut state = HandoffState::new(defer);

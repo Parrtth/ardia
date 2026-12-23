@@ -9,7 +9,8 @@
 //! off.
 
 use super::{
-    FrameSource, MacWindowState, frame_drawable, layout_writes, native_views, record_latency_input,
+    FrameSource, MacWindowState, deferred_presents, frame_drawable, layout_writes, native_views,
+    record_latency_input,
 };
 use crate::{GesturePhase, GestureTransition, MetalFrames};
 use gpui::{
@@ -89,10 +90,13 @@ pub(super) fn present_resize(
         return;
     }
     lock.commit_request.require_next_frame();
+    lock.presents_resize = true;
+    deferred_presents::present_late_step(&mut lock);
     let Some(frames) = metal_frames(&lock).filter(|frames| frames.supports_gesture_present())
     else {
         drop(lock);
         super::present_commit_frame(window_state);
+        window_state.lock().presents_resize = false;
         return;
     };
     let interval = refresh_interval(&lock);
@@ -101,6 +105,7 @@ pub(super) fn present_resize(
     frames.mark_gesture_wanted();
     drop(lock);
     draw(window_state, &frames);
+    window_state.lock().presents_resize = false;
     schedule_tick(window_state, &frames);
 }
 
@@ -176,7 +181,7 @@ fn draw(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
     lock.in_frame_callback = true;
     lock.last_present_deferred = false;
     lock.renderer.set_display_link_attached(true);
-    lock.renderer.set_frame_drawable(Some(drawable));
+    lock.renderer.set_frame_target(Some(drawable));
     drop(lock);
     callback(RequestFrameOptions {
         signal_at,

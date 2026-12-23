@@ -22,14 +22,14 @@ use std::{
     time::Instant,
 };
 
-pub(super) use gpui_apple::drawable::Drawable;
+pub(super) use gpui_apple::{drawable::Drawable, metal_renderer::FrameTarget};
 
 /// What a frame drawn outside a display link's update draws into.
 pub(super) enum FrameDrawable {
     /// A display link supplies the drawable, or the renderer has no layer.
     Supplied,
     /// A drawable taken from the layer with the lock released.
-    Acquired(Drawable),
+    Acquired(FrameTarget),
     /// The layer had no drawable to give.
     Unavailable,
 }
@@ -321,7 +321,7 @@ impl Acquisition {
 }
 
 pub(super) fn prefetch(state: &MacWindowState, groups: &[gpui::CompositedGroup]) {
-    if state.drawable_parking.is_parked() {
+    if state.drawable_parking.is_parked() || state.resizes_with_surfaces() {
         state.drawable_acquisition.cancel_prefetch();
         state.composited_groups.cancel_prefetch();
         return;
@@ -345,15 +345,29 @@ pub(super) fn prefetch(state: &MacWindowState, groups: &[gpui::CompositedGroup])
     }
 }
 
+fn resize_surface(state: &MacWindowState) -> Option<FrameTarget> {
+    let layer = state.renderer.layer()?;
+    let resizing = state.resizes_with_surfaces();
+    resizing.then(|| state.renderer.surface_for(layer))?
+}
+
 pub(super) fn immediate(
     window_state: &Mutex<MacWindowState>,
     prepare: impl FnOnce(&mut MacWindowState) -> bool,
-) -> Option<Drawable> {
-    let (drawable, live) = with_unlocked(
+) -> Option<FrameTarget> {
+    let mut surface = None;
+    let acquired = with_unlocked(
         window_state,
         |state| {
             state.request_frame_callback.as_ref()?;
-            if !prepare(state) || state.deferred_presents.len() >= MAX_DEFERRED_DRAWABLES {
+            if !prepare(state)
+                || state.deferred_presents.len() >= MAX_DEFERRED_DRAWABLES
+                || state.resize_waits_for_gpu()
+            {
+                return None;
+            }
+            surface = resize_surface(state);
+            if surface.is_some() {
                 return None;
             }
             let layer = state.renderer.layer()?;
@@ -374,11 +388,15 @@ pub(super) fn immediate(
             Some((request, deadline, live))
         },
         |(request, deadline, live)| Some((request.and_then(|r| r.drawable(deadline)), live)),
-    )?;
+    );
+    if surface.is_some() {
+        return surface;
+    }
+    let (drawable, live) = acquired?;
     if !live && drawable.is_none() {
         notify_deferred_frame(window_state);
     }
-    drawable
+    drawable.map(Into::into)
 }
 
 fn notify_deferred_frame(window_state: &Mutex<MacWindowState>) {
@@ -428,10 +446,17 @@ pub(super) fn layer_to_fetch(state: &MacWindowState) -> Fetch<'_> {
         };
     }
     if state.deferred_presents.len() >= MAX_DEFERRED_DRAWABLES
+        || state.resize_waits_for_gpu()
         || (state.in_frame_callback && !state.deferred_presents.is_empty())
     {
         return Fetch::Skip {
             drawable: FrameDrawable::Unavailable,
+            cancel: true,
+        };
+    }
+    if let Some(surface) = resize_surface(state) {
+        return Fetch::Skip {
+            drawable: FrameDrawable::Acquired(surface),
             cancel: true,
         };
     }
@@ -493,7 +518,7 @@ pub(super) fn next_drawable(window_state: &Mutex<MacWindowState>) -> FrameDrawab
                     state.drawable_acquisition.prefetch(layer);
                 }
             }
-            FrameDrawable::Acquired(drawable)
+            FrameDrawable::Acquired(drawable.into())
         }
         None => FrameDrawable::Unavailable,
     }
@@ -501,9 +526,9 @@ pub(super) fn next_drawable(window_state: &Mutex<MacWindowState>) -> FrameDrawab
 
 /// Draws `scene` into `drawable` the way a display link's frame would, then
 /// leaves the renderer detached again.
-pub(super) fn draw_into(renderer: &mut Renderer, drawable: Drawable, scene: &gpui::Scene) -> bool {
+pub(super) fn draw_into(renderer: &mut Renderer, target: FrameTarget, scene: &gpui::Scene) -> bool {
     renderer.set_display_link_attached(true);
-    renderer.set_frame_drawable(Some(drawable));
+    renderer.set_frame_target(Some(target));
     let drew = renderer.draw(scene).is_some();
     renderer.set_frame_drawable(None);
     renderer.set_display_link_attached(false);

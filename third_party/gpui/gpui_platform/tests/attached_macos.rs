@@ -9,7 +9,9 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod macos {
     mod layout_cycle;
+    mod live_resize;
     mod native_hits;
+    mod page_lead;
     mod parked_window;
 
     use gpui::{
@@ -127,6 +129,10 @@ mod macos {
             parked_window::run();
             return;
         }
+        if std::env::args().any(|arg| arg == "--live-resize") {
+            live_resize::run();
+            return;
+        }
         if std::env::args().any(|arg| arg == "--layout-cycle") {
             layout_cycle::run();
             a11y_window_teardown_preserves_kvo_observers();
@@ -179,6 +185,10 @@ mod macos {
             native_hits::run();
             return;
         }
+        if std::env::args().any(|arg| arg == "--page-lead") {
+            page_lead::run();
+            return;
+        }
         std::thread::scope(|scope| {
             scope.spawn(the_frame_tap_films_hidden_windows_only_when_switched_on);
             layout_observation_hooks_appkits_crash_handler();
@@ -198,6 +208,7 @@ mod macos {
         hosted_window_composites_glass_in_paint_order();
         hosted_window_stacks_a_fading_material_between_the_page_and_glass();
         native_hits::run();
+        page_lead::run();
         hosted_window_routes_input_through_its_host();
         hosted_window_forwards_drags_to_the_page_beneath();
         hosted_window_drags_text_and_files_out();
@@ -213,6 +224,7 @@ mod macos {
         a_full_screen_page_moved_to_another_window_moves_its_placeholder_registration();
         hosted_window_can_be_replaced_at_once();
         hosted_window_will_close_stops_display_link_immediately();
+        live_resize::run();
         let fallback = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--cv-display-link")
             .env("ARDIA_GPUI_METAL_DISPLAY_LINK", "0")

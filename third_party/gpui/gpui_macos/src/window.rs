@@ -254,6 +254,14 @@ unsafe fn build_classes() {
                 view_did_change_backing_properties as extern "C" fn(_, Sel),
             );
             decl.add_method(
+                sel!(viewWillStartLiveResize),
+                view_will_start_live_resize as extern "C" fn(_, Sel),
+            );
+            decl.add_method(
+                sel!(viewDidEndLiveResize),
+                view_did_end_live_resize as extern "C" fn(_, Sel),
+            );
+            decl.add_method(
                 sel!(setFrameSize:),
                 set_frame_size as extern "C" fn(_, Sel, NSSize),
             );
@@ -823,6 +831,7 @@ pub(crate) struct MacWindowState {
     activated_least_once: bool,
     closed: Arc<AtomicBool>,
     pending_resize: bool,
+    presents_resize: bool,
     pending_move: bool,
     pending_appearance_change: bool,
     delivered_appearance: Option<String>,
@@ -1489,15 +1498,18 @@ impl MacWindowState {
         drawable_parking::unpark_layer(&mut self.drawable_parking, &mut self.renderer)
     }
 
-    fn current_drawable_size(
-        &self,
-        drawable: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
-    ) -> Option<Size<DevicePixels>> {
-        let texture = objc2_quartz_core::CAMetalDrawable::texture(drawable);
-        let drawable_size = size(
-            DevicePixels(objc2_metal::MTLTexture::width(&*texture) as i32),
-            DevicePixels(objc2_metal::MTLTexture::height(&*texture) as i32),
-        );
+    fn resizes_with_surfaces(&self) -> bool {
+        self.renderer.can_resize_with_surfaces()
+            && (self.native_window().inLiveResize()
+                || (self.presents_resize && self.renderer.chrome_surfaces_bound()))
+    }
+
+    fn resize_waits_for_gpu(&self) -> bool {
+        self.resizes_with_surfaces() && self.deferred_presents.holds_resize_step()
+    }
+
+    fn current_drawable_size(&self, target: &renderer::FrameTarget) -> Option<Size<DevicePixels>> {
+        let drawable_size = target.size();
         if !self.drawable_parking.is_parked()
             && self
                 .pending_drawable_size
@@ -1512,7 +1524,10 @@ impl MacWindowState {
         &mut self,
         drawable: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
     ) -> bool {
-        let Some(drawable_size) = self.current_drawable_size(drawable) else {
+        if self.resize_waits_for_gpu() {
+            return false;
+        }
+        let Some(drawable_size) = self.current_drawable_size(&drawable.retain().into()) else {
             return false;
         };
         drawable_parking::update_can_draw(
@@ -1522,14 +1537,11 @@ impl MacWindowState {
         )
     }
 
-    pub(super) fn can_draw_acquired(
-        &mut self,
-        drawable: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
-    ) -> bool {
+    pub(super) fn can_draw_acquired(&mut self, target: &renderer::FrameTarget) -> bool {
         if self.keeps_drawables_parked() {
             return false;
         }
-        let Some(drawable_size) = self.current_drawable_size(drawable) else {
+        let Some(drawable_size) = self.current_drawable_size(target) else {
             return false;
         };
         drawable_parking::acquired_can_draw(
@@ -2025,6 +2037,7 @@ impl MacWindow {
                 activated_least_once: false,
                 closed: Arc::new(AtomicBool::new(false)),
                 pending_resize: false,
+                presents_resize: false,
                 pending_move: false,
                 pending_appearance_change: false,
                 delivered_appearance: None,
@@ -2349,7 +2362,8 @@ impl MacWindow {
             && (!link_callback || this.deferred_present_delivery.is_some())
             && (scene.traffic_lights.is_some()
                 || native_view_layout.changes_composited_groups(&this)
-                || (link_callback && !supports_gesture_present));
+                || (link_callback && !supports_gesture_present)
+                || this.resizes_with_surfaces());
         this.renderer.set_chrome_transaction(chrome_transaction);
         if this.in_commit_frame
             && !material_changes
@@ -2479,22 +2493,13 @@ impl MacWindow {
                 return Vec::new();
             };
             let frame_format = frame_size
-                .map(|acquired| {
-                    let texture = objc2_quartz_core::CAMetalDrawable::texture(&**acquired);
-                    objc2_metal::MTLTexture::pixelFormat(&*texture)
-                })
+                .map(|acquired| objc2_metal::MTLTexture::pixelFormat(&*acquired.texture))
                 .or_else(|| this.renderer.supplied_drawable_format());
             if frame_format.is_some_and(|format| format != main.pixelFormat()) {
                 return Vec::new();
             }
             let window = frame_size
-                .map(|acquired| {
-                    let texture = objc2_quartz_core::CAMetalDrawable::texture(&**acquired);
-                    size(
-                        DevicePixels(objc2_metal::MTLTexture::width(&*texture) as i32),
-                        DevicePixels(objc2_metal::MTLTexture::height(&*texture) as i32),
-                    )
-                })
+                .map(renderer::FrameTarget::size)
                 .or_else(|| this.renderer.supplied_drawable_size())
                 .unwrap_or_else(|| {
                     let drawable_size = main.drawableSize();
@@ -2504,8 +2509,10 @@ impl MacWindow {
                     )
                 });
             let scale_factor = f64::from(this.scale_factor());
+            let this = &mut *this;
+            let surfaces = this.resizes_with_surfaces().then_some(&this.renderer);
             this.composited_groups
-                .layers_for(groups, &main, scale_factor, window)
+                .layers_for(groups, &main, scale_factor, window, surfaces)
         };
         composited_groups::prepare(groups, acquire)
     }
@@ -2549,13 +2556,17 @@ impl MacWindow {
                     }
                 }
             };
+        let resize_step = this.pending_drawable_size.is_some() && this.resizes_with_surfaces();
+        this.renderer.set_resize_step(resize_step);
         let drew = match drawable {
-            frame_drawable::FrameDrawable::Acquired(drawable)
+            frame_drawable::FrameDrawable::Acquired(target)
                 if !this.renderer.is_display_link_attached() =>
             {
-                if this.can_draw_acquired(&drawable) {
-                    watch(&this, &drawable);
-                    frame_drawable::draw_into(&mut this.renderer, drawable, scene)
+                if this.can_draw_acquired(&target) {
+                    if let Some(drawable) = &target.drawable {
+                        watch(&this, drawable);
+                    }
+                    frame_drawable::draw_into(&mut this.renderer, target, scene)
                 } else {
                     log::warn!("skipped a frame: acquired a parked-size drawable");
                     false
@@ -3315,9 +3326,9 @@ impl PlatformWindow for MacWindow {
             on_screen: window.isVisible() && visibility(&state).is_visible(),
             display_link_attached: state.frame_source_attached(),
             drawables_parked: state.drawable_parking.is_parked(),
-            pending_presents: state
-                .unpresented_frames
-                .saturating_add(u32::try_from(state.deferred_presents.len()).unwrap_or(u32::MAX)),
+            pending_presents: state.unpresented_frames.saturating_add(
+                u32::try_from(state.deferred_presents.waiting()).unwrap_or(u32::MAX),
+            ),
             renderer: Some(renderer_health::of(&state)),
         }
     }
@@ -4020,7 +4031,7 @@ impl PlatformWindow for MacWindow {
                 "presentation_required": state.commit_request.requested(),
                 "commit_request_pending": state.commit_request.is_pending(),
                 "layouts_held_for_present": state.layouts_held_for_present,
-                "deferred_presents_pending": state.deferred_presents.len(),
+                "deferred_presents_pending": state.deferred_presents.waiting(),
                 "deferred_presents_presented": state.deferred_presents.presented(),
                 "deferred_presents_superseded": state.deferred_presents.superseded(),
                 "traffic_light_pending": state.traffic_light_requests.pending().is_some(),
@@ -5700,13 +5711,20 @@ extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         schedule_traffic_light_layout(&window_state);
     } else {
         lock.move_traffic_light();
-        if lock.pending_drawable_size.is_some()
-            && !lock.pending_resize
-            && lock.resize_callback.is_some()
-        {
-            drop(layout_guard);
-            gesture_present::present_resize(&window_state, lock);
-        }
+        drop(layout_guard);
+        present_pending_resize(&window_state, lock);
+    }
+}
+
+fn present_pending_resize(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    lock: parking_lot::MutexGuard<'_, MacWindowState>,
+) {
+    if lock.pending_drawable_size.is_some()
+        && !lock.pending_resize
+        && lock.resize_callback.is_some()
+    {
+        gesture_present::present_resize(window_state, lock);
     }
 }
 
@@ -5877,6 +5895,7 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>, nested: 
     }
 
     lock.set_drawable_size(drawable_size);
+    lock.deferred_presents.drop_late_step();
     crate::fast::composition::scale_factor_changed(&mut lock, scale_factor, drawable_size);
 
     drop(lock);
@@ -6051,6 +6070,24 @@ extern "C" fn view_did_change_backing_properties(this: &AnyObject, _: Sel) {
     let window_state = unsafe { get_window_state(this) };
     layout_guard.record(Writer::Callback, window_state.lock().native_window());
     update_window_scale_factor(&window_state, layout_guard.is_nested());
+}
+
+extern "C" fn view_will_start_live_resize(this: &AnyObject, _: Sel) {
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSView)), viewWillStartLiveResize];
+    }
+    let window_state = unsafe { get_window_state(this) };
+    window_state.lock().renderer.forget_last_resize_step();
+}
+
+extern "C" fn view_did_end_live_resize(this: &AnyObject, _: Sel) {
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSView)), viewDidEndLiveResize];
+    }
+    let window_state = unsafe { get_window_state(this) };
+    if !layout_writes::in_layout_or_display_callback() {
+        present_pending_resize(&window_state, window_state.lock());
+    }
 }
 
 extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {

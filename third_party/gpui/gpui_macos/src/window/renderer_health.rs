@@ -53,7 +53,7 @@ pub(super) fn stall_flags(state: &MacWindowState) -> StallFlags {
             .deferred_present_delivery
             .as_ref()
             .is_some_and(|delivery| delivery.is_observing_commit()),
-        !state.deferred_presents.is_empty(),
+        state.deferred_presents.waiting() > 0,
     ])
 }
 
@@ -78,7 +78,7 @@ pub(super) fn of(state: &MacWindowState) -> RendererHealth {
             .is_some_and(|delivery| delivery.is_observing_commit()),
         unpresented_frames: state.unpresented_frames,
         unavailable_drawables: state.unavailable_drawables,
-        deferred_presents_pending: saturated(state.deferred_presents.len()),
+        deferred_presents_pending: saturated(state.deferred_presents.waiting()),
         deferred_presents_presented: state.deferred_presents.presented(),
         deferred_presents_superseded: state.deferred_presents.superseded(),
         link_frames_deferred: state.link_frames_deferred_for_groups,
