@@ -2933,7 +2933,7 @@ class RunnerTest(unittest.TestCase):
     def test_macos_harnesses_have_distinct_objc_classes_and_relaunch_with_a_selector(self):
         directory = gpui.REPO / "crates/ardia-app/tests/macos_harnesses"
         classes = []
-        for path in directory.glob("*.rs"):
+        for path in directory.rglob("*.rs"):
             source = path.read_text()
             classes.extend(re.findall(r'#\[name = "(\w+)"\]', source))
             if "std::env::current_exe()" in source:
