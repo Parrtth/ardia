@@ -1,4 +1,4 @@
-#[path = "hidden_pages_live_resize.rs"]
+#[path = "native_windows/hidden_pages_live_resize.rs"]
 mod hidden_pages_live_resize;
 
 pub(crate) fn run() {
