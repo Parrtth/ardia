@@ -145,6 +145,28 @@ fn a_top_strip_split_keeps_each_speaker_in_place_and_mutes_without_switching_pan
         assert_eq!(browser.drawn(cx, speaker), resting, "hover moved {speaker}");
         press_twice_and_check(&browser, cx, speaker, pane, &shown);
     }
+    press_the_fading_speaker(&browser, cx, selector("strip-mute", &other), &other, &shown);
+}
+
+fn press_the_fading_speaker(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    name: &'static str,
+    pane: &TabId,
+    active: &TabId,
+) {
+    let resting = browser.drawn(cx, name);
+    quiet(browser, cx, pane);
+    step(browser, cx, crate::sidebar::tab_badge_motion::BADGE_MS / 8);
+    assert!(!shows(browser, cx, name), "{name} is fading out");
+    let mut visual = browser.visual(cx);
+    visual.simulate_click(
+        point(resting.left() + px(4.), resting.center().y),
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert_eq!(&browser.active(), active, "a fading {name} selects nothing");
+    assert!(!muted(browser, pane), "a fading {name} mutes nothing");
 }
 
 fn crowded_strip(cx: &mut TestAppContext) -> (Browser, Vec<TabId>) {
@@ -199,6 +221,15 @@ fn a_compact_split_keeps_both_speaker_badges_clickable(cx: &mut TestAppContext) 
     step(&browser, cx, crate::sidebar::tab_badge_motion::BADGE_MS);
     for pane in panes {
         press_twice_and_check(
+            &browser,
+            cx,
+            selector("strip-badge-mute", pane),
+            pane,
+            &shown,
+        );
+    }
+    for pane in panes {
+        press_the_fading_speaker(
             &browser,
             cx,
             selector("strip-badge-mute", pane),

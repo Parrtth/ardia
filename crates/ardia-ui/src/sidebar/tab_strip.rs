@@ -1364,6 +1364,7 @@ fn favicon_speaker_badge(
         speaker_badge_disc(hsla(c.look.theme.window_tint[0]))
             .opacity(speaker_frame.presence)
             .scale(speaker_frame.scale())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(glyph)
             .when(speaker_frame.moving, |d| {
                 d.child(crate::sidebar::tab_row::frame_pump())

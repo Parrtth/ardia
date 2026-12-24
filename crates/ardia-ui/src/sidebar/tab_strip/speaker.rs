@@ -45,6 +45,7 @@ pub(super) fn inline_speaker(
             .justify_center()
             .opacity(speaker_frame.presence)
             .scale(speaker_frame.scale())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(glyph)
             .into_any_element()
     };
