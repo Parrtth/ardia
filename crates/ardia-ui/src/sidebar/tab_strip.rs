@@ -5,12 +5,14 @@ mod hit_area;
 mod insets;
 mod peek;
 mod slots;
+mod speaker;
 mod widths;
 use drag_snapshot::DragGeometry;
 use hit_area::{chip_hit_outset, tile_hit_outset};
 use peek::disarm_peek_at_edge;
 pub use peek::*;
 use slots::{strip_body, tab_chip_tucked};
+use speaker::{chip_speaker_frame, inline_speaker};
 #[cfg(test)]
 pub(crate) use widths::STALE_STRIP_WIDTHS_KEPT;
 use widths::{StripWidths, WidthKey};
@@ -1371,74 +1373,6 @@ fn favicon_speaker_badge(
 }
 
 const RENAME_MIN_WIDTH: f32 = 60.0;
-
-fn chip_speaker_frame(
-    c: &Chrome,
-    tab: &Tab,
-) -> (crate::sidebar::tab_badge_motion::SpeakerFrame, bool) {
-    let mute = ardia_state::mute::mute_state(c.state, tab);
-    let sound = tab.live.audible || mute.is_some();
-    let speaker_frame = crate::sidebar::tab_badge_motion::speaker(
-        c.window.id.as_str(),
-        &tab.id,
-        sound,
-        mute.is_some(),
-    );
-    (speaker_frame, sound)
-}
-
-fn inline_speaker(
-    c: &Chrome,
-    tab: &Tab,
-    speaker_frame: crate::sidebar::tab_badge_motion::SpeakerFrame,
-    sound: bool,
-    ink: Hsla,
-    reserved: f32,
-) -> gpui::Div {
-    let glyph = crate::sidebar::tab_row::animated_speaker_glyph(speaker_frame, 11., ink);
-    let content = if sound {
-        crate::sidebar::tab_row::speaker_badge(
-            c,
-            tab,
-            crate::sidebar::tab_row::SpeakerBadge {
-                id: "strip-mute",
-                size: (SPEAKER_BOX, SPEAKER_BOX),
-                radius: strip_control_radius(SPEAKER_BOX),
-                backing: None,
-            },
-            glyph,
-        )
-        .relative()
-        .flex_none()
-        .opacity(speaker_frame.presence)
-        .scale(speaker_frame.scale())
-        .into_any_element()
-    } else {
-        div()
-            .flex_none()
-            .size(px(SPEAKER_BOX))
-            .flex()
-            .items_center()
-            .justify_center()
-            .opacity(speaker_frame.presence)
-            .scale(speaker_frame.scale())
-            .child(glyph)
-            .into_any_element()
-    };
-    div()
-        .flex_none()
-        .ml(px(CHIP_LABEL_GAP * reserved))
-        .w(px(SPEAKER_BOX * reserved))
-        .h(px(SPEAKER_BOX))
-        .when(!sound, |d| d.overflow_hidden())
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(content)
-        .when(speaker_frame.moving, |d| {
-            d.child(crate::sidebar::tab_row::frame_pump())
-        })
-}
 
 fn native_tab_chip(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> AnyElement {
     let active = c.is_active(&tab.id);
