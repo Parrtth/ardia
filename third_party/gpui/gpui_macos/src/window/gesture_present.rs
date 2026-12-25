@@ -91,7 +91,9 @@ pub(super) fn present_resize(
     }
     lock.commit_request.require_next_frame();
     lock.presents_resize = true;
-    deferred_presents::present_late_step(&mut lock);
+    drop(lock);
+    deferred_presents::present_late_step(window_state);
+    let mut lock = window_state.lock();
     let Some(frames) = metal_frames(&lock).filter(|frames| frames.supports_gesture_present())
     else {
         drop(lock);
