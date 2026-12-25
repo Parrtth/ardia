@@ -744,6 +744,7 @@ pub(crate) enum BackgroundTag {
     LinearGradient = 1,
     PatternSlash = 2,
     Checkerboard = 3,
+    FrameBlur = 4,
 }
 
 /// A color space for color interpolation.
@@ -802,6 +803,9 @@ impl std::fmt::Debug for Background {
                 "Checkerboard({:?}, {})",
                 self.solid, self.gradient_angle_or_pattern_height
             ),
+            BackgroundTag::FrameBlur => {
+                write!(f, "FrameBlur({})", self.gradient_angle_or_pattern_height)
+            }
         }
     }
 }
@@ -847,6 +851,16 @@ pub fn checkerboard(color: impl Into<Hsla>, size: f32) -> Background {
         tag: BackgroundTag::Checkerboard,
         solid: color.into(),
         gradient_angle_or_pattern_height: size,
+        ..Default::default()
+    }
+}
+
+#[allow(missing_docs)]
+pub fn frame_blur(radius: f32) -> Background {
+    Background {
+        tag: BackgroundTag::FrameBlur,
+        solid: black(),
+        gradient_angle_or_pattern_height: radius,
         ..Default::default()
     }
 }
@@ -921,6 +935,16 @@ impl Background {
         }
     }
 
+    #[allow(missing_docs)]
+    pub fn frame_blur_radius(&self) -> Option<f32> {
+        (self.tag == BackgroundTag::FrameBlur).then_some(self.gradient_angle_or_pattern_height)
+    }
+
+    #[allow(missing_docs)]
+    pub fn frame_blur_reach(radius: f32) -> f32 {
+        (radius.abs() * 1.2).ceil() + 1.
+    }
+
     /// Use specified color space for color interpolation.
     ///
     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/color-interpolation-method>
@@ -946,7 +970,7 @@ impl Background {
             BackgroundTag::Solid => self.solid.is_transparent(),
             BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
-            BackgroundTag::Checkerboard => self.solid.is_transparent(),
+            BackgroundTag::Checkerboard | BackgroundTag::FrameBlur => self.solid.is_transparent(),
         }
     }
 }

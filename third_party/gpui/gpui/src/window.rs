@@ -8511,12 +8511,31 @@ impl Window {
         self.invalidator.debug_assert_paint();
         if (top <= Pixels::ZERO && bottom <= Pixels::ZERO)
             || radius <= Pixels::ZERO
-            || !self.platform_window.composites_opacity_groups()
             || self.next_frame.scene.is_capturing()
         {
             return paint(self);
         }
         let scale = self.scale_factor();
+        if !self.platform_window.composites_opacity_groups() {
+            let result = paint(self);
+            if self.platform_window.blurs_painted_frame() {
+                let radius = f32::from(radius) * scale;
+                let reach = px(crate::Background::frame_blur_reach(radius) / scale);
+                for (y, depth, radius) in [
+                    (bounds.top(), top, radius),
+                    (bounds.bottom() - bottom - reach, bottom, -radius),
+                ] {
+                    if depth > Pixels::ZERO {
+                        let strip = Bounds::new(
+                            point(bounds.left(), y),
+                            size(bounds.size.width, depth + reach),
+                        );
+                        self.paint_quad(crate::fill(strip, crate::frame_blur(radius)));
+                    }
+                }
+            }
+            return result;
+        }
         self.next_frame.scene.push_scroll_blur(crate::ScrollBlur {
             bounds: bounds.scale(scale),
             top: top.scale(scale),

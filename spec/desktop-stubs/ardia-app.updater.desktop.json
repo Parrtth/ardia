@@ -12,6 +12,6 @@
     "DesktopUpdateDriver::on_channel_switched": "desktop-only:only-windows-holds-an-installer-until-quit",
     "DesktopUpdateDriver::on_found_install_after": "desktop-only:only-linux-installs-while-ardia-runs",
     "DesktopUpdateDriver::on_held_update_dropped": "desktop-only:only-windows-holds-an-installer-until-quit",
-    "show_not_set_up": "tracked:#16477"
+    "show_not_set_up": "desktop-only:settings-explains-it-and-only-the-mac-menu-asks"
   }
 }

@@ -1389,12 +1389,7 @@ impl Tx<'_> {
                 created
             }
         };
-        let index = {
-            let tw = self.require_window(&target)?;
-            let t = self.require_tab(&tab)?;
-            self.insertion_index(&tw, &t, false)
-        };
-        self.move_tab(&tab, &target, index)?;
+        self.move_in_as_new_tab(&tab, &target)?;
         if self.s.windows.contains_key(window) {
             self.close_window(window, false);
         }

@@ -928,6 +928,17 @@ test("macOS screen rates are read in one place, whose worker never asks for the 
   assert.equal(quoted(read(rates).match(/ASK_DIRECTLY_SWITCH: &str = .+;/)[0])[0].slice(2), patch.match(/HasSwitch\(\s*\+?\s*"([\w-]+)"\)/)[1]);
 });
 
+test("the launch hooks both macOS calls that start a drag, so its source hears one end", () => {
+  const app = "crates/ardia-app/src";
+  const fns = rustFns(maskLiterals(production(read(`${app}/drag_sessions/macos.rs`))));
+  const body = (name) => fns.find((fn) => fn.name === name).body;
+  assert.match(body("end_each_drag_once"), /beginDraggingSessionWithItems:event:source:[^]*?&BEGIN[^]*drag_image_selector\(\),\s*&DRAG_IMAGE/);
+  assert.match(body("begin"), /guard_source\(source\);[^]*original\(view, selector, items, event, source\)/, "the source is guarded before the drag can end");
+  assert.match(body("may_tell"), /self\.kept\.push\(\(session, now\)\)/, "the session outlives its end");
+  const launch = rustFns(maskLiterals(production(read(`${app}/boot/macos.rs`)))).find((fn) => fn.name === "launch");
+  assert.match(launch.body, /^[^{]*\{\s*crate::platform::drag_sessions::end_each_drag_once\(\);/, "before anything can start a drag");
+});
+
 test("macOS cancels drawable prefetch before attaching a Metal display link", () => {
   let callers = 0;
   for (const path of rust("third_party/gpui/gpui_macos/src")) {

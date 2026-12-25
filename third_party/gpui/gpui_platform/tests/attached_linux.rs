@@ -428,6 +428,7 @@ mod linux_host {
         a_window_builds_no_pipelines_until_it_draws(&host, &platform, &engine);
         a_page_waits_for_its_window_while_another_app_has_the_keys(&host, &platform, &engine);
         a_window_manager_can_give_a_dialog_the_keys_after_ardia_moved_them(&host, &platform);
+        keys_nobody_holds_follow_the_pointer_out_of_ardia_and_back(&host, &platform, &engine);
         input_waiting_after_a_late_frame_goes_before_the_hosts_work(&host, &platform, &engine);
         if window_manager_runs(&engine) {
             assert!(
@@ -1975,6 +1976,9 @@ mod linux_host {
         );
 
         window.set_focused_native_view(None);
+        engine
+            .warp_pointer(x11rb::NONE, xid, 0, 0, 0, 0, 40, 40)
+            .unwrap();
         focus_window(host, engine, xproto::InputFocus::POINTER_ROOT.into());
         assert!(!window.keys_are_elsewhere(), "no window has the keys");
         window.set_focused_native_view(Some(id));
@@ -1982,6 +1986,233 @@ mod linux_host {
         assert_eq!(focus(), page, "so the page takes them");
 
         focus_window(host, engine, engine.setup().roots[0].root);
+        drop(attachment);
+        drop(window);
+        engine.destroy_window(page).unwrap();
+        engine.destroy_window(other_app).unwrap();
+        engine.sync().unwrap();
+        host.pump_for(Duration::from_millis(50));
+    }
+
+    fn keys_nobody_holds_follow_the_pointer_out_of_ardia_and_back(
+        host: &PollLoop,
+        platform: &Rc<dyn Platform>,
+        engine: &RustConnection,
+    ) {
+        let root = engine.setup().roots[0].root;
+        let root_events = engine.get_window_attributes(root).unwrap().reply().unwrap();
+        if root_events
+            .all_event_masks
+            .contains(xproto::EventMask::SUBSTRUCTURE_REDIRECT)
+        {
+            eprintln!("attached_linux: unheld keys skipped, a window manager gives out the keys");
+            return;
+        }
+        let nobody = u32::from(xproto::InputFocus::POINTER_ROOT);
+        let (window, xid) = open_window(platform, 44);
+        host.pump_until(|| is_viewable(engine, xid), "the GPUI window to map");
+        let scale = window.scale_factor();
+        let gpui_keys = Rc::new(Cell::new(0));
+        window.on_input(Box::new({
+            let gpui_keys = gpui_keys.clone();
+            move |input| {
+                if matches!(input, PlatformInput::KeyDown(_)) {
+                    gpui_keys.set(gpui_keys.get() + 1);
+                }
+                DispatchEventResult::default()
+            }
+        }));
+        let focused_page = Rc::new(Cell::new(None));
+        window.on_native_view_focused(Box::new({
+            let focused_page = focused_page.clone();
+            move |id| focused_page.set(Some(id))
+        }));
+        let page = create_page(engine);
+        let id = NativeViewId::for_test(44);
+        let view = NonNull::new(page as usize as *mut c_void).unwrap();
+        let attachment = unsafe { window.attach_native_view(id, view) }.expect("a page attaches");
+        window.draw(&scene_with_page(id, scale));
+        host.pump_until(|| is_viewable(engine, page), "the page to show");
+        let other_app = create_page(engine);
+        engine.map_window(other_app).unwrap();
+        engine.sync().unwrap();
+
+        let focus = || engine.get_input_focus().unwrap().reply().unwrap().focus;
+        let point_at = |x: i16, y: i16| {
+            fake_pointer(engine, xproto::MOTION_NOTIFY_EVENT, 0, Some((x, y)));
+        };
+        let inside = device([150., 150., 0., 0.], scale);
+        let on_page = engine
+            .translate_coordinates(xid, root, inside[0] as i16, inside[1] as i16)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let settle = || host.pump_for(Duration::from_millis(100));
+        let field_takes_focus = || {
+            window.leave_keys_to_pointer(false);
+            window.set_focused_native_view(None);
+            settle();
+        };
+
+        engine
+            .configure_window(
+                other_app,
+                &xproto::ConfigureWindowAux::new()
+                    .x(700)
+                    .y(700)
+                    .width(100)
+                    .height(100)
+                    .stack_mode(xproto::StackMode::ABOVE),
+            )
+            .unwrap();
+        let point_at_ardia = || {
+            point_at(on_page.dst_x, on_page.dst_y);
+            settle();
+        };
+        let point_at_other_app = || {
+            point_at(750, 750);
+            settle();
+        };
+        let type_key = || {
+            settle();
+            engine_events(engine);
+            gpui_keys.set(0);
+            press_key(engine);
+            settle();
+            let heard = engine_events(engine);
+            let hears = |window: xproto::Window| {
+                heard
+                    .iter()
+                    .filter(|event| matches!(event, Event::KeyPress(key) if key.event == window))
+                    .count()
+            };
+            (gpui_keys.get(), hears(page), hears(other_app))
+        };
+        const ARDIA: (usize, usize, usize) = (1, 0, 0);
+        const PAGE_HEARS: (usize, usize, usize) = (0, 1, 0);
+        const OTHER_APP: (usize, usize, usize) = (0, 0, 1);
+        let click_page = || {
+            focused_page.set(None);
+            click_at(engine, xid, inside[0] as i16, inside[1] as i16);
+            settle();
+            if let Some(id) = focused_page.get() {
+                window.set_focused_native_view(Some(id));
+                settle();
+            }
+        };
+
+        point_at_ardia();
+        focus_window(host, engine, nobody);
+        click_page();
+        assert_eq!(type_key(), PAGE_HEARS, "a clicked page takes the keys");
+        point_at_other_app();
+        assert_eq!(
+            type_key(),
+            OTHER_APP,
+            "after a click, keys follow the pointer to another app"
+        );
+        point_at_ardia();
+        assert_eq!(type_key(), PAGE_HEARS, "and come back with it");
+
+        window.draw(&Scene::default());
+        host.pump_until(|| !is_viewable(engine, page), "the clicked page to hide");
+        settle();
+        assert_ne!(focus(), nobody, "Ardia keeps the keys of a page that hides");
+        point_at_other_app();
+        assert_eq!(
+            type_key(),
+            OTHER_APP,
+            "a page that hid doesn't keep keys from another app"
+        );
+        point_at_ardia();
+        assert_eq!(focus(), nobody, "a hidden page doesn't take them again");
+        window.draw(&scene_with_page(id, scale));
+        host.pump_until(|| is_viewable(engine, page), "the page to show again");
+
+        window.set_focused_native_view(None);
+        focus_window(host, engine, nobody);
+        point_at_other_app();
+        window.set_focused_native_view(Some(id));
+        settle();
+        assert!(window.keys_are_elsewhere(), "the keys go to another app");
+        assert_eq!(
+            type_key(),
+            OTHER_APP,
+            "a page that opens doesn't take keys from another app"
+        );
+        point_at_ardia();
+        assert_eq!(
+            type_key(),
+            PAGE_HEARS,
+            "it gets them once the pointer comes"
+        );
+
+        focus_window(host, engine, nobody);
+        field_takes_focus();
+        assert_eq!(type_key(), ARDIA, "Ardia's field takes the keys");
+        point_at_other_app();
+        assert_eq!(
+            type_key(),
+            OTHER_APP,
+            "with a field open, keys follow the pointer to another app"
+        );
+        point_at_ardia();
+        assert_eq!(type_key(), ARDIA, "the open field takes them again");
+        window.leave_keys_to_pointer(true);
+        window.set_focused_native_view(None);
+        settle();
+        assert_eq!(focus(), nobody, "a closed field gives the keys back");
+
+        field_takes_focus();
+        assert_eq!(type_key(), ARDIA, "a field takes the keys once more");
+        focus_window(host, engine, other_app);
+        point_at_other_app();
+        assert_eq!(
+            focus(),
+            other_app,
+            "another app that took the keys itself keeps them"
+        );
+        point_at_ardia();
+        field_takes_focus();
+        click_page();
+        assert_eq!(
+            focus(),
+            other_app,
+            "also when the pointer and a click come back to Ardia"
+        );
+
+        point_at_other_app();
+        focus_window(host, engine, nobody);
+        field_takes_focus();
+        assert_eq!(
+            focus(),
+            nobody,
+            "keys going to an app under the pointer stay there"
+        );
+
+        point_at_ardia();
+        focus_window(host, engine, nobody);
+        let redirect_root = |mask: xproto::EventMask| {
+            engine
+                .change_window_attributes(
+                    root,
+                    &xproto::ChangeWindowAttributesAux::new().event_mask(mask),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        redirect_root(xproto::EventMask::SUBSTRUCTURE_REDIRECT);
+        field_takes_focus();
+        click_page();
+        assert_eq!(
+            focus(),
+            nobody,
+            "a window manager gives out the keys itself"
+        );
+        redirect_root(xproto::EventMask::NO_EVENT);
+
+        focus_window(host, engine, root);
         drop(attachment);
         drop(window);
         engine.destroy_window(page).unwrap();

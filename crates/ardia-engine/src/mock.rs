@@ -344,6 +344,7 @@ impl MockState {
             tab: id,
             loading: true,
         });
+        let moved = tab.info.url != entry.url;
         tab.info.url = entry.url.clone();
         tab.info.committed_url = entry.url.clone();
         let origin = origin_of(&entry.url);
@@ -351,10 +352,12 @@ impl MockState {
         tab.info.document_origin = origin;
         tab.info.committed_document_count += 1;
         tab.info.committed_http_status = 200;
-        out.push(EngineEvent::UrlChanged {
-            tab: id,
-            url: entry.url.clone(),
-        });
+        if moved {
+            out.push(EngineEvent::UrlChanged {
+                tab: id,
+                url: entry.url.clone(),
+            });
+        }
         out.push(EngineEvent::DocumentCommitted { tab: id });
         tab.info.title = entry.title.clone();
         out.push(EngineEvent::TitleChanged {

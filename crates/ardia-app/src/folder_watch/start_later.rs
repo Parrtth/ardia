@@ -8,7 +8,10 @@ pub(crate) enum Start {
     Refused,
 }
 
-pub(crate) fn try_until_settled(what: &'static str, start: impl Fn() -> Start + Send + 'static) {
+pub(crate) fn try_until_settled(
+    what: &'static str,
+    start: impl Fn() -> Start + Send + 'static,
+) -> bool {
     let timed = crate::counted::schedule_under(what, TRY_AGAIN_AFTER, move || {
         if start() == Start::Refused {
             try_until_settled(what, start);
@@ -17,4 +20,5 @@ pub(crate) fn try_until_settled(what: &'static str, start: impl Fn() -> Start + 
     if !timed {
         log::warn!("[watch] the {what} doesn't start until Ardia starts again");
     }
+    timed
 }

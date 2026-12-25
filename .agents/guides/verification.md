@@ -133,7 +133,7 @@ Monitor application activation throughout. If Settings unexpectedly becomes fron
 
 ## Reference Images
 
-`crates/ardia-ui/tests/shots/golden.rs` draws the sidebar, toolbar, command bar, New Tab and Settings offscreen from the real views, with a stepped clock, bundled fonts, a mock host and fixed sizes. Each surface has five images that cover every pair of light or dark, 1x or 2x, narrow or wide, and glass or classic. References are in `tests/shots/goldens/<os>`, one set per OS, because Metal and Vulkan blend and rasterize differently.
+`crates/ardia-ui/tests/shots/golden.rs` draws the sidebar, toolbar, command bar, New Tab and Settings (at rest and scrolled) offscreen from the real views, with a stepped clock, bundled fonts, a mock host and fixed sizes. Each surface has five images that cover every pair of light or dark, 1x or 2x, narrow or wide, and glass or classic. References are in `tests/shots/goldens/<os>`, one set per OS, because Metal and Vulkan blend and rasterize differently.
 
 ```sh
 scripts/ui-goldens.mjs check

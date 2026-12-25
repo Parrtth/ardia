@@ -190,7 +190,7 @@ impl Tx<'_> {
         }
     }
 
-    fn group_with_opener(&mut self, id: &TabId, opener: &TabId, background: bool) {
+    pub(super) fn group_with_opener(&mut self, id: &TabId, opener: &TabId, background: bool) {
         let (Some(tab), Some(source)) = (self.s.tabs.get(id), self.s.tabs.get(opener)) else {
             return;
         };

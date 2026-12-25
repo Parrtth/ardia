@@ -198,7 +198,7 @@ impl Manager {
         let deadline = Instant::now() + SHUTDOWN_BUDGET;
         self.stop_hot_reload();
         let _ = self.journal_watch.lock().take();
-        self.journal.flush_until(deadline);
+        self.journal.finish_by(deadline);
         self.clear_launches_by(deadline);
         let watcher = self.folder_watch.lock().take();
         let (stopped, waiting) = std::sync::mpsc::channel();

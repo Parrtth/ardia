@@ -3888,6 +3888,20 @@ void InstallModals() {
 
 }
 
+namespace {
+
+void BecomeBackgroundApp() {
+  if (NSApp) {
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    return;
+  }
+  ProcessSerialNumber own = {0, kCurrentProcess};
+  const OSStatus status = TransformProcessType(&own, kProcessTransformToBackgroundApplication);
+  if (status != noErr) NSLog(@"[ardia-engine] background: macOS still lists this app as a normal one (%d)", (int)status);
+}
+
+}
+
 extern "C" ArdiaBridgeStatus ardia_bridge_install_background_guard(void) {
   return Guarded([&]() -> ArdiaBridgeStatus {
     bool expected = false;
@@ -3895,7 +3909,7 @@ extern "C" ArdiaBridgeStatus ardia_bridge_install_background_guard(void) {
     guard::InstallWindowLevels();
     guard::InstallActivation();
     guard::InstallModals();
-    if (NSApp) [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    BecomeBackgroundApp();
     return ARDIA_BRIDGE_OK;
   });
 }

@@ -1153,6 +1153,13 @@ impl X11Client {
 
     fn handle_event(&self, event: Event) -> Option<()> {
         crate::fast::composition::x11::observe_stacking(&self.0.borrow().xcb_connection, &event);
+        if let Event::XinputEnter(crossing) | Event::XinputLeave(crossing) = &event
+            && let Some(window) = self
+                .get_window(crossing.event)
+                .or_else(|| crate::fast::composition::x11::pointer_window(crossing.event))
+        {
+            window.native_views.pointer_crossed();
+        }
         match event {
             Event::DestroyNotify(event) => {
                 if let Some((window, _)) = self.native_view_owner(event.window) {
