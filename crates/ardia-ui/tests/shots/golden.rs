@@ -133,10 +133,6 @@ fn stand_still(shot: &mut Shot, look: Look) {
     let handle = shot.handle;
     shot.cx
         .set_window_composites_liquid_glass(handle, look.glass);
-    shot.cx.set_window_composites_opacity_groups(
-        handle,
-        ardia_state::platform::Platform::current().is_mac(),
-    );
     if look.glass {
         shot.cx
             .update_window(handle, |_, window, _| {

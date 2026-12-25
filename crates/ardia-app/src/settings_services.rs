@@ -579,7 +579,7 @@ impl AppCoordinator {
         reply
     }
 
-    pub(crate) fn run_settings_call(&self, call: SettingsCall) -> CallReply {
+    pub(crate) fn settings_call_in(&self, call: SettingsCall, dir: Option<String>) -> CallReply {
         match &call {
             SettingsCall::ExportBookmarks(profile) => {
                 return self.export_bookmarks_for_settings(profile);
@@ -667,7 +667,7 @@ impl AppCoordinator {
         let Some(profile) = call.profile().cloned() else {
             return refused("no profile");
         };
-        let (Some(engine), Some(dir)) = (self.engine(), self.service_profile_dir(&profile)) else {
+        let (Some(engine), Some(dir)) = (self.engine(), dir) else {
             return refused("the profile isn't open");
         };
         if let SettingsCall::RevealPassword { .. } = &call

@@ -223,6 +223,15 @@
       "iphone": "shared",
       "android": "shared"
     },
+    "sidebar-library": {
+      "title": "Library page past the first Space",
+      "core": "platform-native",
+      "macos": "implemented",
+      "windows": "implemented",
+      "linux": "implemented",
+      "iphone": "desktop-only:desktop-sidebar-and-desktop-tabs",
+      "android": "desktop-only:desktop-sidebar-and-desktop-tabs"
+    },
     "spaces": {
       "title": "Spaces / Profiles",
       "core": "ardia-sync-merge, ardia-mobile-store",
@@ -493,8 +502,9 @@
       "macos": "implemented",
       "windows": "implemented",
       "linux": "implemented",
-      "iphone": "tracked:#12925",
-      "android": "tracked:#12925"
+      "iphone": "shared",
+      "android": "shared",
+      "mobileKey": "browsing.switchToOpenTab"
     },
     "commandScrollZoom": {
       "macos": "implemented",
@@ -631,7 +641,7 @@
       "macos": "implemented",
       "windows": "tracked:#8163",
       "linux": "tracked:#8164",
-      "iphone": "tracked:#11177",
+      "iphone": "implemented",
       "android": "implemented",
       "mobileKey": "settings.barMatchesPage"
     },
@@ -675,7 +685,7 @@
       "macos": "implemented",
       "windows": "not-applicable:liquid-glass-is-an-apple-material",
       "linux": "not-applicable:liquid-glass-is-an-apple-material",
-      "iphone": "tracked:#11177",
+      "iphone": "implemented",
       "android": "desktop-only:liquid-glass-apple-only",
       "mobileKey": "settings.barTint"
     },
@@ -683,7 +693,7 @@
       "macos": "implemented",
       "windows": "tracked:#13138",
       "linux": "tracked:#13138",
-      "iphone": "tracked:#13266",
+      "iphone": "implemented",
       "android": "implemented",
       "mobileKey": "settings.collapseBottomBar",
       "needs": [
@@ -701,7 +711,7 @@
       "macos": "implemented",
       "windows": "not-applicable:liquid-glass-is-an-apple-material",
       "linux": "not-applicable:liquid-glass-is-an-apple-material",
-      "iphone": "tracked:#11177",
+      "iphone": "desktop-only:iphone-bars-are-always-liquid-glass",
       "android": "implemented",
       "mobileKey": "settings.interfaceStyle"
     },
@@ -1630,7 +1640,7 @@
       "macos": "shared",
       "windows": "shared",
       "linux": "shared",
-      "iphone": "tracked:#13832",
+      "iphone": "shared",
       "android": "shared",
       "mobileAction": "RunAutoArchive"
     },
@@ -1688,9 +1698,8 @@
       "macos": "shared",
       "windows": "shared",
       "linux": "shared",
-      "iphone": "shared",
-      "android": "shared",
-      "mobileBasis": "mobile-store-tab-groups"
+      "iphone": "tracked:#11987",
+      "android": "tracked:#11987"
     },
     "copyDiagnostics": {
       "macos": "implemented",
@@ -1739,9 +1748,8 @@
       "macos": "shared",
       "windows": "shared",
       "linux": "shared",
-      "iphone": "shared",
-      "android": "shared",
-      "mobileAction": "Open"
+      "iphone": "tracked:#11987",
+      "android": "tracked:#11987"
     },
     "emailPageLocation": {
       "macos": "implemented",
@@ -1810,8 +1818,8 @@
       "macos": "implemented",
       "windows": "implemented",
       "linux": "implemented",
-      "iphone": "implemented",
-      "android": "implemented"
+      "iphone": "tracked:#11987",
+      "android": "tracked:#11987"
     },
     "forward": {
       "macos": "implemented",
@@ -1996,9 +2004,8 @@
       "macos": "shared",
       "windows": "shared",
       "linux": "shared",
-      "iphone": "shared",
-      "android": "shared",
-      "mobileBasis": "mobile-store-tab-groups"
+      "iphone": "tracked:#11987",
+      "android": "tracked:#11987"
     },
     "newWindow": {
       "macos": "implemented",
@@ -2047,7 +2054,7 @@
       "macos": "implemented",
       "windows": "implemented",
       "linux": "implemented",
-      "iphone": "tracked:#8377",
+      "iphone": "implemented",
       "android": "implemented"
     },
     "openPeekAsTab": {
@@ -2167,8 +2174,8 @@
       "macos": "implemented",
       "windows": "implemented",
       "linux": "implemented",
-      "iphone": "implemented",
-      "android": "implemented"
+      "iphone": "tracked:#11987",
+      "android": "tracked:#11987"
     },
     "restoreArcFolders": {
       "macos": "implemented",

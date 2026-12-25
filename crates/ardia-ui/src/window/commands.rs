@@ -113,7 +113,7 @@ impl BrowserWindowView {
         }
         let home = self.host.new_tab_home(&self.window_id);
         if home.url.is_some() {
-            let _ = self.open_new_tab_home(&home);
+            let _ = self.open_new_tab_home(&home, NewTab::by_command(), window, cx);
             self.on_store(ardia_state::Topics::ALL, window, cx);
             return;
         }
@@ -121,7 +121,7 @@ impl BrowserWindowView {
         self.dispatch(
             Action::NewTab {
                 window: self.window_id.clone(),
-                tab: NewTab::default(),
+                tab: NewTab::by_command(),
             },
             window,
             cx,
@@ -581,6 +581,11 @@ impl BrowserWindowView {
         }
     }
 
+    pub(crate) fn clean_up_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::sidebar::clean_up_upsell::clean_up_now(&*self.host, &self.window_id);
+        self.on_store(ardia_state::Topics::ALL, window, cx);
+    }
+
     pub(crate) fn run_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.run_command_with_modifiers(id, None, window, cx);
     }
@@ -910,13 +915,7 @@ impl BrowserWindowView {
                     }
                 }
             }
-            Command::CleanUpTabs => {
-                for msg in
-                    crate::sidebar::clean_up_upsell::clean_up_now(&self.state, &self.window_id)
-                {
-                    self.handle(msg, window, cx);
-                }
-            }
+            Command::CleanUpTabs => self.clean_up_tabs(window, cx),
             Command::UndoClearTabs => {
                 self.dispatch(Action::UndoClear { window: window_id }, window, cx)
             }

@@ -179,12 +179,13 @@ pub fn language_code(raw: &str) -> bool {
 }
 
 settings! {
-    AutoArchiveInterval = "tabs.autoArchiveInterval", Kind::Pattern(auto_archive_interval), SettingValue::Text(AutoArchiveInterval::Day.key().into());
+    AutoArchiveInterval = "tabs.autoArchiveInterval", Kind::Pattern(auto_archive_interval), SettingValue::Text(AutoArchiveInterval::Never.key().into());
     NightShade = "browsing.nightShade", Kind::Choice(NIGHT_SHADE), SettingValue::Text("disabled".into());
     AdaptiveDarkSites = "browsing.adaptiveDarkSites", Kind::Pattern(adaptive_dark_sites), SettingValue::Text("{}".into());
     SwipeNavigation = "browsing.swipeNavigation", Kind::Choice(SWIPE), SettingValue::Text("screenEdges".into());
     AppLinks = "browsing.appLinks", Kind::Choice(APP_LINKS), SettingValue::Text("app".into());
     SearchSuggestions = "browsing.searchSuggestions", Kind::Flag, SettingValue::Bool(true);
+    SwitchToOpenTab = "browsing.switchToOpenTab", Kind::Flag, SettingValue::Bool(true);
     SearchEngine = "browsing.searchEngine", Kind::Pattern(engine_id), SettingValue::Text("google".into());
     CustomSiteSearches = "search.customSiteSearches", Kind::Pattern(custom_site_searches), SettingValue::Text("[]".into());
     CollapseBottomBar = "settings.collapseBottomBar", Kind::OptionalFlag, SettingValue::Bool(true);

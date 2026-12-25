@@ -7,7 +7,7 @@ use ardia_mobile_store::downloads::{
 };
 use ardia_mobile_store::history::{HistoryChange, Transition, VisitCursor, VisitInput, day_start};
 use ardia_mobile_store::{
-    OpenRequest, Store, StoreEvent, TabAction, TabOrigin, TabPatch, TabSpaces,
+    AutoArchiveInterval, OpenRequest, Store, StoreEvent, TabAction, TabOrigin, TabPatch, TabSpaces,
 };
 use parking_lot::Mutex;
 
@@ -34,13 +34,16 @@ fn open_in(store: &Store, url: &str, space: Option<&str>, now: i64) -> String {
         .id
 }
 
-fn two_spaces(store: &Store, current: &str) {
+fn two_spaces(store: &Store, current: &str, now: i64) {
     store
-        .set_spaces(TabSpaces {
-            current: Some(current.to_owned()),
-            default_id: Some("home".to_owned()),
-            known: vec!["home".to_owned(), "work".to_owned()],
-        })
+        .set_spaces(
+            TabSpaces {
+                current: Some(current.to_owned()),
+                default_id: Some("home".to_owned()),
+                known: vec!["home".to_owned(), "work".to_owned()],
+            },
+            now,
+        )
         .unwrap();
 }
 
@@ -80,7 +83,7 @@ fn download(id: &str, started_ms: i64) -> DownloadRecord {
 fn several_tabs_move_to_a_space_in_one_revision_and_keep_their_order() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = watched_store(dir.path());
-    two_spaces(&store, "home");
+    two_spaces(&store, "home", 0);
     let a = open_in(&store, "https://a.example/", Some("home"), 1);
     let b = open_in(&store, "https://b.example/", Some("home"), 2);
     let c = open_in(&store, "https://c.example/", Some("home"), 3);
@@ -238,7 +241,7 @@ fn close_all_is_one_undo_step() {
 fn the_archive_pages_by_space_and_the_default_space_keeps_unassigned_tabs() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = watched_store(dir.path());
-    two_spaces(&store, "home");
+    two_spaces(&store, "home", 0);
     let mut ids = Vec::new();
     for (i, (url, space)) in [
         ("https://home.example/", Some("home")),
@@ -433,6 +436,98 @@ fn downloads_page_newest_first_and_report_each_change() {
     );
 }
 
+const SECRET: &str = "https://me:pass@files.example:8443/private/a.zip?token=1#part";
+const SITE: &str = "https://files.example:8443";
+
+fn put_as(store: &Store, id: &str, started_ms: i64, state: DownloadState, source_url: &str) {
+    let record = DownloadRecord {
+        source_url: source_url.to_owned(),
+        state,
+        ..download(id, started_ms)
+    };
+    store.put_download(&record).unwrap();
+}
+
+fn addresses(store: &Store) -> Vec<String> {
+    let mut records = store.downloads(100).unwrap();
+    records.reverse();
+    records
+        .into_iter()
+        .map(|record| record.source_url)
+        .collect()
+}
+
+fn download_resets(seen: &Mutex<Vec<StoreEvent>>) -> usize {
+    let reset = StoreEvent::DownloadsChanged {
+        change: DownloadsChange::Reset,
+    };
+    seen.lock().iter().filter(|event| **event == reset).count()
+}
+
+#[test]
+fn clearing_all_history_blanks_every_download_address_and_keeps_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, seen) = watched_store(dir.path());
+    put_as(&store, "d1", 1, DownloadState::Finished, SECRET);
+    put_as(&store, "d2", 2, DownloadState::Failed, SECRET);
+    store.clear_history().unwrap();
+    assert_eq!(addresses(&store), ["", ""]);
+    assert_eq!(download_resets(&seen), 1);
+}
+
+#[test]
+fn clearing_a_range_blanks_only_the_downloads_started_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, seen) = watched_store(dir.path());
+    for (id, started_ms) in [("d1", 9), ("d2", 10), ("d3", 19), ("d4", 20)] {
+        put_as(&store, id, started_ms, DownloadState::Failed, SECRET);
+    }
+    store.delete_history_range(10, 20).unwrap();
+    assert_eq!(addresses(&store), [SECRET, "", "", SECRET]);
+    assert_eq!(download_resets(&seen), 1);
+}
+
+#[test]
+fn a_download_that_ends_after_a_clear_does_not_bring_its_address_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = watched_store(dir.path());
+    put_as(&store, "d1", 1, DownloadState::Running, SECRET);
+    put_as(&store, "d2", 2, DownloadState::Running, SECRET);
+    store.clear_history().unwrap();
+    put_as(&store, "d1", 1, DownloadState::Finished, SECRET);
+    put_as(&store, "d2", 2, DownloadState::Failed, SECRET);
+    assert_eq!(addresses(&store), ["", ""]);
+}
+
+#[test]
+fn a_finished_download_keeps_only_its_site_and_a_failed_one_can_still_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = watched_store(dir.path());
+    let blob = "blob:https://files.example/0f8f";
+    put_as(&store, "d1", 1, DownloadState::Running, SECRET);
+    put_as(&store, "d1", 1, DownloadState::Finished, SECRET);
+    put_as(&store, "d2", 2, DownloadState::Finished, blob);
+    put_as(&store, "d3", 3, DownloadState::Failed, SECRET);
+    assert_eq!(addresses(&store), [SITE, "", SECRET]);
+}
+
+#[test]
+fn opening_a_store_shortens_the_finished_addresses_an_older_build_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = watched_store(dir.path());
+    put_as(&store, "d1", 1, DownloadState::Finished, SECRET);
+    put_as(&store, "d2", 2, DownloadState::Failed, SECRET);
+    store.close().unwrap();
+    drop(store);
+    let side =
+        rusqlite::Connection::open(dir.path().join(ardia_mobile_store::DATABASE_FILE)).unwrap();
+    side.execute("UPDATE downloads SET source_url = ?1", [SECRET])
+        .unwrap();
+    drop(side);
+    let (reopened, _) = watched_store(dir.path());
+    assert_eq!(addresses(&reopened), [SITE, SECRET]);
+}
+
 #[test]
 fn a_visit_cursor_is_exclusive() {
     let dir = tempfile::tempdir().unwrap();
@@ -589,4 +684,44 @@ fn only_rows_the_phone_still_shows_list_an_icon() {
         ("https://visited.example/b", false),
     ];
     assert_eq!(shown(), rows.map(|(url, icon)| (url.to_owned(), icon)));
+}
+
+#[test]
+fn a_tab_read_after_switching_spaces_stays_open_and_current_after_a_relaunch() {
+    for incognito in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = watched_store(dir.path());
+        two_spaces(&store, "home", 0);
+        let work = open_in(&store, "https://work.example/", Some("work"), 9 * HOUR);
+        open_in(&store, "https://home.example/", Some("home"), 10 * HOUR);
+        if incognito {
+            let request = OpenRequest {
+                is_private: true,
+                ..OpenRequest::new("https://incognito.example/", TabOrigin::Typed)
+            };
+            store
+                .apply(TabAction::Open { request }, 10 * HOUR + HOUR / 2)
+                .unwrap();
+        }
+        two_spaces(&store, "work", 11 * HOUR);
+        if incognito {
+            store.apply(TabAction::CloseAllPrivate, 11 * HOUR).unwrap();
+        }
+        assert_eq!(store.snapshot().selected_id, Some(work.clone()));
+        drop(store);
+
+        let (relaunched, _) = watched_store(dir.path());
+        let selected = relaunched.snapshot().selected_id;
+        let archive = TabAction::RunAutoArchive {
+            interval: AutoArchiveInterval::OneHour,
+            in_use: Vec::new(),
+        };
+        relaunched.apply(archive, 11 * HOUR + HOUR / 12).unwrap();
+        let still_open = relaunched.snapshot().open.iter().any(|tab| tab.id == work);
+        assert_eq!(
+            (selected, still_open),
+            (Some(work), true),
+            "incognito: {incognito}"
+        );
+    }
 }

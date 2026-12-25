@@ -169,6 +169,7 @@ pub struct ProfileUnloading {
     pub eager_loaded: bool,
     pub reopened_at: HashMap<String, Instant>,
     pub kept_for_cli: HashSet<String>,
+    pub unload_unsupported: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -475,7 +476,7 @@ impl AppCoordinator {
                 return UnloadOutcome::Busy("history".into());
             }
             self.unbind_tab(tab);
-            self.bridge.lock().lifecycle.history_bound.remove(tab);
+            self.bridge.lock().lifecycle.history_pages.unload(tab);
             unloaded_tabs.push(tab.clone());
         }
         self.close_blocker_for_profile(engine_profile);
@@ -565,6 +566,17 @@ impl AppCoordinator {
         }
     }
 
+    pub(crate) fn retire_container_tabs(&self, tabs: Vec<TabId>) {
+        let Some(engine) = self.engine() else {
+            return;
+        };
+        for tab in tabs {
+            if let Some(engine_tab) = self.engine_tab(&tab) {
+                self.retire_engine_tab(&tab, engine_tab, &engine);
+            }
+        }
+    }
+
     pub(crate) fn delete_container_data(
         &self,
         container: crate::coordinator::ContainerData,
@@ -575,13 +587,7 @@ impl AppCoordinator {
             engine_profile,
             tabs,
         } = container;
-        if let (Some(engine), true) = (self.engine(), !tabs.is_empty()) {
-            for tab in tabs {
-                if let Some(engine_tab) = self.engine_tab(&tab) {
-                    self.retire_engine_tab(&tab, engine_tab, &engine);
-                }
-            }
-        }
+        self.retire_container_tabs(tabs);
         self.container_work(ContainerWork::Delete, folder, engine_profile, container)
     }
 
@@ -737,7 +743,7 @@ impl AppCoordinator {
                     unique.push(engine_profile);
                 }
             }
-            if let Some(orphaned) = self
+            let orphaned = self
                 .bridge
                 .lock()
                 .lifecycle
@@ -745,10 +751,8 @@ impl AppCoordinator {
                 .orphaned
                 .get(&folder)
                 .copied()
-                && !unique.contains(&orphaned)
-            {
-                unique.push(orphaned);
-            }
+                .filter(|orphaned| !unique.contains(orphaned));
+            unique.extend(orphaned);
             let pending_links: Vec<EngineTabId> =
                 self.bridge.lock().pending_links.keys().copied().collect();
             let mut all_released = true;
@@ -762,6 +766,13 @@ impl AppCoordinator {
                     || self.hidden_profile_busy(engine_profile)
                 {
                     all_released = false;
+                    continue;
+                }
+                if orphaned == Some(engine_profile) {
+                    let closed =
+                        self.close_orphaned_engine_profile(engine_profile, engine.as_ref());
+                    all_released &=
+                        closed || self.bridge.lock().lifecycle.profiles.unload_unsupported;
                     continue;
                 }
                 self.close_blocker_for_profile(engine_profile);
@@ -839,43 +850,42 @@ impl AppCoordinator {
             self.wake_lifecycle();
             return;
         }
-        self.close_blocker_for_profile(engine_profile);
-        match engine.release_profile(engine_profile) {
-            Ok(()) => {
-                self.forget_engine_profile(engine_profile);
-                self.bridge
-                    .lock()
-                    .lifecycle
-                    .profiles
-                    .had_pages
-                    .remove(folder);
-            }
-            Err(problem) if problem.is_gone() => {
-                self.forget_engine_profile(engine_profile);
-                self.bridge
-                    .lock()
-                    .lifecycle
-                    .profiles
-                    .had_pages
-                    .remove(folder);
-            }
-            Err(problem) => {
-                log::debug!("{engine_profile} stayed loaded: {problem}");
-                let mut bridge = self.bridge.lock();
-                bridge
-                    .lifecycle
-                    .profiles
-                    .orphaned
-                    .insert(folder.to_owned(), engine_profile);
-                bridge
-                    .lifecycle
-                    .profiles
-                    .had_pages
-                    .insert(folder.to_owned());
-                drop(bridge);
-                self.wake_lifecycle();
-            }
+        if self.close_orphaned_engine_profile(engine_profile, engine) {
+            self.bridge
+                .lock()
+                .lifecycle
+                .profiles
+                .had_pages
+                .remove(folder);
+        } else {
+            self.leave_to_idle_sweep(folder.to_owned(), engine_profile);
         }
+    }
+
+    pub(crate) fn close_orphaned_engine_profile(
+        &self,
+        engine_profile: EngineProfileId,
+        engine: &dyn ardia_engine::BrowserEngine,
+    ) -> bool {
+        self.close_blocker_for_profile(engine_profile);
+        self.release_hidden_of_profile(engine_profile);
+        if self.bridge.lock().lifecycle.profiles.unload_unsupported {
+            return false;
+        }
+        let answer = engine.unload_idle_profile(engine_profile);
+        let closed = match &answer {
+            Ok(status) => status != "busy",
+            Err(problem) => problem.is_gone(),
+        };
+        if closed {
+            self.forget_engine_profile(engine_profile);
+        } else {
+            log::debug!("{engine_profile} stayed loaded: {answer:?}");
+        }
+        if matches!(answer, Err(EngineError::Unsupported(_))) {
+            self.bridge.lock().lifecycle.profiles.unload_unsupported = true;
+        }
+        closed
     }
 }
 
@@ -2064,17 +2074,60 @@ mod tests {
                 ("Work", ProfileColor::Green),
                 ("Office", ProfileColor::Purple),
             ];
-            let root = dir.display().to_string();
-            let (app, engine, _win) =
-                app_with_profiles("symlink-delete-guard", &sym, &p_work, |e| {
-                    e.set_profile_root(root);
-                });
-            pump_app(&app);
-            let work_ep = app.engine_profile(&p_work).unwrap();
-            delete_profiles(&app, vec![p_work, p_upper]);
-            assert!(engine.profile_info(work_ep).is_ok());
-            delete_profiles(&app, vec![p_office]);
-            assert!(engine.profile_info(work_ep).is_err());
+            for (unloads, sweeps) in [(true, false), (true, true), (false, true)] {
+                let (app, engine, _win) =
+                    app_with_profiles("symlink-delete-guard", &sym, &p_work, |e| {
+                        e.set_profile_root(dir.display().to_string());
+                        let refusal = EngineError::Unsupported("unload idle profiles");
+                        e.set_idle_unload_error((!unloads).then_some(refusal));
+                    });
+                pump_app(&app);
+                let work_ep = app.engine_profile(&p_work).unwrap();
+                let link_ep = app.resolve_profile(&p_office).unwrap();
+                assert_ne!(work_ep, link_ep);
+                let is_open = |id: EngineProfileId| engine.profile_info(id).is_ok();
+                let is_listed = |id: EngineProfileId| {
+                    let bridge = app.bridge.lock();
+                    let mut listed = bridge.lifecycle.profiles.orphaned.values();
+                    listed.any(|listed| *listed == id)
+                };
+                delete_profiles(&app, vec![p_work.clone(), p_upper.clone()]);
+                pump_parked(&app);
+                assert!(is_open(work_ep) && is_listed(work_ep));
+                if sweeps {
+                    let state = app.store().snapshot();
+                    app.release_unused_profiles(&state);
+                    assert_eq!((is_open(work_ep), is_listed(work_ep)), (!unloads, !unloads));
+                    let bridge = app.bridge.lock();
+                    assert!(!AppCoordinator::profiles_release_active(&bridge, &state));
+                }
+                delete_profiles(&app, vec![p_office.clone()]);
+                pump_parked(&app);
+                assert!(!is_open(work_ep) && !is_listed(work_ep));
+                assert_eq!((is_open(link_ep), is_listed(link_ep)), (!unloads, !unloads));
+                let calls = engine.calls();
+                assert!(!calls.iter().any(|call| matches!(
+                    call,
+                    ardia_engine::mock::MockCall::Profile(id, ardia_engine::ProfileCommand::Release)
+                        if [work_ep, link_ep].contains(id)
+                )));
+                if unloads && sweeps {
+                    continue;
+                }
+                let asked = |folder: &str| {
+                    calls.iter().any(|call| {
+                        matches!(
+                            call,
+                            ardia_engine::mock::MockCall::Service { name, args, .. }
+                                if name == DELETE_PROFILE_DATA && args["folder"] == folder
+                        )
+                    })
+                };
+                assert!(asked("Profile work") && !asked("Profile Office"));
+                let snap = app.store().snapshot();
+                let mut toasts = snap.windows.values().flat_map(|w| w.chrome.toasts.iter());
+                assert!(!toasts.any(|toast| toast.message.contains("“Office”")));
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
 

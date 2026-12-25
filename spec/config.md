@@ -15,6 +15,10 @@ when an absolute override is set. If the GPUI config omits `theme`, an installed
 the CLI theme choice and its sibling `themes/` folder. An explicit GPUI choice, including `null`, takes precedence.
 An explicit data directory keeps its own `config/` folder.
 
+[shared_table.json](../crates/ardia-app/src/plugins/folders/shared_table.json) is the one list of cases for this rule.
+The app's test beside it reads it. The `ardia` command tests against a copy of the file in ardia-browser/plugins
+(#15845); released commands up to 0.12.1 still use the nested folder. Change the rule there first, then in both programs.
+
 `hooks.json` on Linux is the first one found in: `${XDG_CONFIG_HOME:-~/.config}/ardia/`, the nested `config/` folder
 above, `~/.config/ardia/`. The app logs when it leaves another one unused. No other file has this fallback: settings
 and plugins come only from the app's own folder.
@@ -27,7 +31,6 @@ and plugins come only from the app's own folder.
   plugins/<name>/      plugins (spec/plugins-v3.md)
   config.schema.json   written by the app
   theme.schema.json    written by the app
-  plugin.schema.json   written by the app
 ```
 
 Ardia never creates the folder. `ardia config init` does, or the user does.
@@ -344,6 +347,8 @@ Sizes and corner radii, in points.
 | `rowHeight` | 24–56 | 34 | every sidebar row: tabs, folders, groups, live folders, New Tab, the sidebar address field. Drag targeting, list motion and scrolling to a tab follow it |
 | `rowGap` | 0–12 | 3 | the space between sidebar rows, with the same followers |
 | `pinnedHeight` | 28–72 | 41 | pinned tiles in the sidebar's top apps grid, and the grid's drop slots |
+| `pinnedGap` | 2–16 | 6 | the space between pinned tiles, across and down, with the grid's columns and drop slots |
+| `pinnedToList` | 0–48 | 6 | the space from the pinned tiles to the first row under them |
 | `sidebarWidth` | 160–400 | none: the width is yours | the sidebar takes this width when you switch to the theme or change the value, and a double-click on the sidebar edge returns to it |
 | `radius.row` | 0–24 | 10 | sidebar rows, the sidebar address field, top-strip tabs |
 | `radius.pinned` | 0–24 | 10 | pinned tiles |
@@ -360,6 +365,8 @@ Sizes and corner radii, in points.
 | `hide` | a list of parts (below) | `[]` | hides those parts of the sidebar |
 | `addressField` | `"top"` or `"bottom"` | `"top"` | where the sidebar address field sits, when the address bar is in the sidebar. At the bottom (or hidden), ⌘L and a click on the field open the command bar centred |
 | `newTab` | `"top"` or `"bottom"` | none: Settings › Tabs decides | the New Tab row at the top or bottom of the tab list; set, it wins over Settings › Tabs while the theme is active |
+| `spaceTint` | `"soft"` or `"full"` | `"soft"` | how strongly a Space's custom color covers the window. `"full"` lets the intensity slider reach the solid color, as in Arc. Text still adapts to the color as drawn, and Spaces with a preset color stay as they are |
+| `library` | `"off"` or `"swipe"` | `"off"` | `"swipe"` adds a Library page before the first Space in a sidebar with vertical tabs: swipe back past that Space, or turn a sideways wheel. It lists the window's recent downloads, and each finished file can be opened or dragged into a page or another app. Picking a tab or a Space leaves it. Private windows have none |
 
 The parts `hide` takes, all in the sidebar: `pinned` (the top apps grid, with its drop slots: tabs can't be dragged
 into a hidden grid), `newTab` (the New Tab row, inline or docked), `addressField` (the sidebar address field, when the
@@ -388,14 +395,19 @@ and in Ardia's context menus. A name macOS doesn't have draws nothing.
 
 ## Schemas
 
-The app writes `config.schema.json`, `theme.schema.json` and `plugin.schema.json` (JSON Schema 2020-12) to `<data dir>/config-schema/` at
+The app writes `config.schema.json` and `theme.schema.json` (JSON Schema 2020-12) to `<data dir>/config-schema/` at
 every launch, and into the config folder whenever it exists, rewriting only when the content changed (temp file and
-rename, replacing a symlinked schema rather than writing through it). They are generated from the allowlisted
-`SETTING_SPECS` entries (each spec carries its schema; a test checks schema and validator agree on samples and
-defaults), the command catalog (the property names of `shortcuts`), `colorRoles` (each role's `default` is
-Ardia's dark or light value) and the look spec in `apps/browser/src/lib/themeLook.ts` (ranges, parts and defaults
-of `type`, `metrics`, `layout` and `icons`), so they never drift. They help editors and the CLI; the app always validates with its
-own code.
+rename, replacing a symlinked schema rather than writing through it). A config folder that appears later gets the
+files it lacks. A launch reads `config.json` before it writes any of them, and a write that fails is only logged.
+On Linux an existing config folder, wherever `XDG_CONFIG_HOME` puts it, also gets copies in its
+`config-schema/` and in the `ardia` command's older folder when that exists: `$ARDIA_CONFIG_HOME/ardia/config/` for an
+absolute `ARDIA_CONFIG_HOME`, else its own `config/`.
+They are generated from the accepted setting keys (`CONFIG_SETTING_KEYS`, each with its row in
+`setting_schemas.json` and its value in `Settings::default()`; `shortcuts` and `launchActions` list the command ids
+this platform accepts), the theme roles (each role's `default` is Ardia's dark or light value) and the look
+ranges, parts and defaults in `ardia-theme`.
+They help editors and the CLI; the app always validates with its own code. `plugin.schema.json` isn't written yet:
+there is no schema for manifest 3.
 
 They use only this subset, which `ardia` checks itself without a JSON Schema library (other keywords are ignored):
 `type` (one or a list), `enum`, `const`, `default`, `description`, `minimum`, `maximum`, `exclusiveMinimum`,

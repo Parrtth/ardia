@@ -5,7 +5,7 @@ use ardia_state::actions::{Action, ActionError, Outcome};
 use ardia_state::{ProfileId, TabId, WindowId};
 use ardia_ui::host_data::HostTopics;
 
-use super::{AppCoordinator, ContainerData, ShellEffect};
+use super::{AppCoordinator, ShellEffect};
 use crate::idle_profiles::DeletedProfile;
 
 impl AppCoordinator {
@@ -82,9 +82,10 @@ impl AppCoordinator {
         use ardia_profile::trace::flight::{ActionKind, EventKind, note};
         let kind = match &action {
             Action::NewTab { .. } => ActionKind::Open,
-            Action::ActivateTab { .. } | Action::SelectTabAt { .. } | Action::CycleTab { .. } => {
-                ActionKind::Select
-            }
+            Action::ActivateTab { .. }
+            | Action::SplitBeside { .. }
+            | Action::SelectTabAt { .. }
+            | Action::CycleTab { .. } => ActionKind::Select,
             Action::CloseTabs { .. } => ActionKind::Close,
             Action::Navigate { .. } => ActionKind::Navigate,
             Action::UpdatePage { .. } => ActionKind::Update,
@@ -103,9 +104,12 @@ impl AppCoordinator {
             Action::SetCommandBar { window, state } if state.open => self.close_popup(window),
             _ => {}
         }
-        if let Action::ActivateTab { tab } = &action
-            && self.hands_off_pin(tab, None)
-        {
+        let handed_off = match &action {
+            Action::ActivateTab { tab } => self.hands_off_pin(tab, None),
+            Action::SplitBeside { tab, side } => self.hands_off_pin_to_split(tab, *side),
+            _ => false,
+        };
+        if handed_off {
             return Ok(Outcome::default());
         }
         let navigated_directly = matches!(action, Action::Navigate { .. });
@@ -184,11 +188,13 @@ impl AppCoordinator {
         let blank_tab =
             matches!(&action, Action::NewTab { tab, .. } if tab.url.is_none() && !tab.background);
         let click = match &action {
-            Action::ActivateTab { tab } => self.store.read(|state| {
-                let target = state.tab(tab.as_str())?;
-                let from = state.active_tab(target.window_id.as_str())?;
-                Some((Arc::clone(from), self.clock_now()))
-            }),
+            Action::ActivateTab { tab } | Action::SplitBeside { tab, .. } => {
+                self.store.read(|state| {
+                    let target = state.tab(tab.as_str())?;
+                    let from = state.active_tab(target.window_id.as_str())?;
+                    Some((Arc::clone(from), self.clock_now()))
+                })
+            }
             _ => None,
         };
         let outcome = self.dispatch_to_store(action)?;
@@ -248,8 +254,7 @@ impl AppCoordinator {
                     self.password_app_profile_shown();
                 }
             }
-            Intent::Navigate(tab) => self.load_navigation(&tab),
-            Intent::NavigateIfMoved => {
+            Intent::Navigate => {
                 if let Some(tab) = &outcome.tab {
                     self.load_navigation(tab);
                 }
@@ -269,7 +274,12 @@ impl AppCoordinator {
                 self.forget_profile_binding(profile);
                 self.delete_profile_once_saved(deleted);
             }
-            Intent::DeleteContainer(container) => drop(self.delete_container_data(container)),
+            Intent::DeleteContainer(mut deleted) => {
+                for container in &mut deleted.containers {
+                    self.retire_container_tabs(std::mem::take(&mut container.tabs));
+                }
+                self.delete_profile_once_saved(deleted);
+            }
             Intent::ShareProfileData {
                 profile,
                 previous_key,
@@ -373,7 +383,9 @@ impl AppCoordinator {
                 profile: Some(profile),
                 ..
             } => Some(profile.clone()),
-            Action::ActivateTab { tab } | Action::Navigate { tab, .. } => self
+            Action::ActivateTab { tab }
+            | Action::SplitBeside { tab, .. }
+            | Action::Navigate { tab, .. } => self
                 .store
                 .snapshot()
                 .tab(tab.as_str())
@@ -430,14 +442,13 @@ impl AppCoordinator {
 
 enum Intent {
     None,
-    Navigate(TabId),
-    NavigateIfMoved,
+    Navigate,
     Duplicate(TabId),
     DeleteProfile {
         webkit_store: String,
         deleted: DeletedProfile,
     },
-    DeleteContainer(ContainerData),
+    DeleteContainer(DeletedProfile),
     ShareProfileData {
         profile: ProfileId,
         previous_key: String,
@@ -451,8 +462,7 @@ enum Intent {
 impl Intent {
     fn of(action: &Action, coordinator: &AppCoordinator) -> Self {
         match action {
-            Action::Navigate { tab, .. } => Intent::Navigate(tab.clone()),
-            Action::SetPinnedUrl { url: Some(_), .. } => Intent::NavigateIfMoved,
+            Action::Navigate { .. } | Action::SetPinnedUrl { url: Some(_), .. } => Intent::Navigate,
             Action::DuplicateTab { tab, .. } => Intent::Duplicate(tab.clone()),
             Action::SwitchProfile { .. }
             | Action::OpenWindow { .. }
@@ -485,7 +495,14 @@ impl Intent {
             }
             Action::DeleteContainer { profile, container } => {
                 let state = coordinator.store.snapshot();
-                Intent::DeleteContainer(coordinator.container_data(&state, profile, container))
+                let Some(note) = state.container_to_delete(profile, container) else {
+                    return Intent::None;
+                };
+                Intent::DeleteContainer(DeletedProfile {
+                    note,
+                    engine: None,
+                    containers: vec![coordinator.container_data(&state, profile, container)],
+                })
             }
             Action::ShareProfileData { profile, .. } => {
                 let state = coordinator.store.snapshot();

@@ -106,7 +106,7 @@ fn lead(container: &NSView, old_host: NSSize) -> Option<(Retained<NSView>, Place
         .find(|attached| ptr::eq(&*attached.container, container))?;
     let steady = !attached.warming
         && attached.warp.wanted.is_none()
-        && !attached.warp.shown
+        && attached.warp.shown.is_none()
         && attached.is_in_container();
     let placement = attached.placement.filter(|_| steady)?;
     let led = attached.lead.step(&placement, [size.width, size.height])?;

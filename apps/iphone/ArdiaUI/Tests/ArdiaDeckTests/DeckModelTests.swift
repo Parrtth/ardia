@@ -2,6 +2,7 @@ import ArdiaDesign
 import ArdiaShell
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Synchronization
 import Testing
 @testable import ArdiaDeck
@@ -748,6 +749,41 @@ struct DeckModelTests {
     #expect(leftAt < 0.4)
   }
 
+  @Test func `a card on its own sits in the middle, and glides there when the other card closes`() throws {
+    let clock = TestClock()
+    let geometry = DeckGeometry(screen: CGSize(width: 402, height: 874), safeTop: 62)
+    let deck = lettered(["a", "b"], clock: clock)
+    deck.enter(focusing: "b")
+    func middle() throws -> CGFloat { try #require(deck.cardFrame(of: "b", geometry: geometry)).midX }
+    let stacked = try middle()
+    #expect(abs(stacked - geometry.cardFrame(0).midX) < 0.01 && stacked > 210)
+
+    deck.throwAway("a", geometry: geometry, reduceMotion: false)
+    var places = try [stacked, middle()]
+    for step in 1...120 {
+      clock.now.withLock { $0 = Double(step) / 60 }
+      [deck.scroll, deck.gapClosing, deck.centring].forEach { $0.tick() }
+      try places.append(middle())
+    }
+    #expect(abs(places[1] - stacked) < 0.01)
+    #expect(zip(places, places.dropFirst()).allSatisfy { abs($0 - $1) < 3 })
+    #expect(abs((places.last ?? 0) - 201) < 0.01)
+
+    let lone = lettered(["a"], clock: clock)
+    lone.enter(focusing: "a")
+    let alone = try #require(lone.cardFrame(of: "a", geometry: geometry))
+    #expect(abs(alone.midX - 201) < 0.01)
+    lone.throwAway("a", geometry: geometry, reduceMotion: false)
+    #expect(lone.flights.first?.centring == 1)
+
+    let gliding = lettered(["a", "b"], clock: clock)
+    gliding.enter(focusing: "b")
+    gliding.throwAway("a", geometry: geometry, reduceMotion: false)
+    #expect(gliding.centring.isAnimating && gliding.centring.value < 1)
+    gliding.setQuery("b")
+    #expect(!gliding.centring.isAnimating && gliding.centring.value == 1)
+  }
+
   @Test func `the last card's title and close button leave with it from where they were drawn`() throws {
     let clock = TestClock()
     let deck = lettered(["a", "b", "c"], clock: clock)
@@ -1065,6 +1101,21 @@ struct DeckModelTests {
     #expect(abs(deck.spaceShift.value - (shift + 402)) < 0.001)
     #expect(abs(deck.spaceShift.velocity - velocity) < 0.001)
     #expect(deck.spaceShift.target == 0)
+  }
+
+  @Test func `the app switcher hides Incognito cards after the mode is cleared, until their page has slid out`() {
+    let (deck, clock) = clockedDeck()
+    app.send(.openDeck)
+    #expect(!app.hidesPrivateContent(in: .inactive))
+    deck.slideSide(reduceMotion: false)
+    app.isIncognito = false
+    #expect(app.hidesPrivateContent(in: .inactive))
+    deck.slideSide(reduceMotion: false)
+    #expect(deck.side == .normal)
+    #expect(app.hidesPrivateContent(in: .inactive))
+    advance(clock, to: 3, deck)
+    #expect(deck.leaving == nil)
+    #expect(!app.hidesPrivateContent(in: .inactive))
   }
 
   @Test func `a finger catches a slide to the neighbouring space without the cards jumping`() {

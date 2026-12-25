@@ -50,8 +50,8 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSSize, NSString, NSUInteger, NSURL, ns_string as static_ns_string,
+    NSArray, NSAttributedString, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint,
+    NSProcessInfo, NSRect, NSSize, NSString, NSUInteger, NSURL, ns_string as static_ns_string,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder, UTTypePlainText};
 use parking_lot::Mutex;
@@ -104,6 +104,7 @@ pub(crate) mod native_views;
 mod present_mode;
 mod renderer_health;
 mod resize_rest;
+mod silent_links;
 mod snapshot;
 mod traffic_lights;
 mod underlay;
@@ -126,6 +127,10 @@ static mut WINDOW_STATE_UNARCHIVER_CLASS: *const AnyClass = ptr::null();
 
 static DISPLAY_GENERATION: AtomicU64 = AtomicU64::new(0);
 static APPEARANCE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn display_generation() -> u64 {
+    DISPLAY_GENERATION.load(Ordering::Acquire)
+}
 
 pub(crate) fn bump_display_generation() {
     DISPLAY_GENERATION.fetch_add(1, Ordering::Release);
@@ -862,6 +867,8 @@ pub(crate) struct MacWindowState {
     #[cfg(feature = "test-support")]
     refuses_display_links: bool,
     #[cfg(feature = "test-support")]
+    kept_link_drawables: (usize, Vec<frame_drawable::Drawable>),
+    #[cfg(feature = "test-support")]
     frame_fallback_off: bool,
     #[cfg(feature = "test-support")]
     frame_fallback_served: u32,
@@ -872,6 +879,8 @@ pub(crate) struct MacWindowState {
     zoom_drawable_size: Option<Size<DevicePixels>>,
     link_frames_deferred_for_groups: u64,
     stall_recoveries: u64,
+    silent_links: silent_links::SilentLinks,
+    renewed_layer_unseen: bool,
     stalled_with: gpui::StallFlags,
     debug_stall: debug_stall::DebugStall,
     deferred_presents:
@@ -938,12 +947,9 @@ impl MacWindowState {
         {
             return interval;
         }
-        let screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
-        let interval = if screen.is_null() {
-            0.0
-        } else {
-            unsafe { msg_send![screen, minimumRefreshInterval] }
-        };
+        let interval = self
+            .display_id()
+            .map_or(0.0, |id| crate::screen_rates::rate_of(id).shortest_interval);
         self.cached_refresh_interval
             .set(Some((generation, interval)));
         interval
@@ -1410,6 +1416,10 @@ impl MacWindowState {
     }
 
     fn escalate_to_display_link(&mut self, window_state: &Rc<Mutex<MacWindowState>>) {
+        if self.renewed_layer_unseen {
+            self.request_direct_frame(window_state);
+            return;
+        }
         let attached = matches!(
             &self.frame_source,
             FrameSource::Metal(frames) if frames.is_attached()
@@ -1421,7 +1431,10 @@ impl MacWindowState {
     }
 
     fn attach_display_link(&mut self, window_state: &Rc<Mutex<MacWindowState>>) {
-        if self.closed.load(Ordering::Acquire) || !self.is_occlusion_visible() {
+        if self.closed.load(Ordering::Acquire)
+            || self.renewed_layer_unseen
+            || !self.is_occlusion_visible()
+        {
             return;
         }
         #[cfg(feature = "test-support")]
@@ -1441,6 +1454,7 @@ impl MacWindowState {
                 let main_thread =
                     crate::main_thread_marker().expect("macOS windows require the main thread");
                 let window_state = Rc::downgrade(window_state);
+                self.drawable_acquisition.cancel_prefetch();
                 let source = MetalFrameSource::new(layer, main_thread, interval, move |update| {
                     if let Some(window_state) = window_state.upgrade() {
                         metal_frame(&window_state, update);
@@ -1638,6 +1652,16 @@ impl MacWindowState {
         }
     }
 
+    fn renew_layer(&mut self) {
+        if matches!(self.frame_source, FrameSource::Metal(_))
+            && self.present_mode.is_direct()
+            && self.renderer.renew_layer()
+        {
+            self.drawable_acquisition.forget_layer();
+            self.renewed_layer_unseen = true;
+        }
+    }
+
     fn is_fullscreen(&self) -> bool {
         self.native_window()
             .styleMask()
@@ -1740,6 +1764,31 @@ impl MacWindowState {
 }
 
 pub(crate) struct MacWindow(pub(crate) Rc<Mutex<MacWindowState>>, MainThreadMarker);
+
+fn show_renewed_layer(window_state: &Rc<Mutex<MacWindowState>>) -> bool {
+    let (view, renewed) = {
+        let mut lock = window_state.lock();
+        if !std::mem::take(&mut lock.renewed_layer_unseen) {
+            return false;
+        }
+        let Some(layer) = lock.renderer.layer() else {
+            return false;
+        };
+        (lock.native_view, layer.retain())
+    };
+    liquid_glass::with_disabled_actions(|| unsafe {
+        let shown: Option<Retained<objc2_quartz_core::CALayer>> = msg_send![view.as_ref(), layer];
+        if let Some(shown) = shown {
+            renewed.setGeometryFlipped(shown.isGeometryFlipped());
+            renewed.setFrame(shown.frame());
+            for inner in shown.sublayers().iter().flat_map(|layers| layers.to_vec()) {
+                renewed.addSublayer(&inner);
+            }
+        }
+        let _: () = msg_send![view.as_ref(), setLayer: &*renewed];
+    });
+    true
+}
 
 fn wake_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let mut lock = window_state.lock();
@@ -2069,6 +2118,8 @@ impl MacWindow {
                 #[cfg(feature = "test-support")]
                 refuses_display_links: false,
                 #[cfg(feature = "test-support")]
+                kept_link_drawables: (0, Vec::new()),
+                #[cfg(feature = "test-support")]
                 frame_fallback_off: false,
                 #[cfg(feature = "test-support")]
                 frame_fallback_served: 0,
@@ -2079,6 +2130,8 @@ impl MacWindow {
                 zoom_drawable_size: None,
                 link_frames_deferred_for_groups: 0,
                 stall_recoveries: 0,
+                silent_links: silent_links::SilentLinks::default(),
+                renewed_layer_unseen: false,
                 stalled_with: gpui::StallFlags::default(),
                 debug_stall: debug_stall::DebugStall::from_env(),
                 deferred_presents: Default::default(),
@@ -2345,6 +2398,7 @@ impl MacWindow {
             this.sync_sharing_indicator();
         }
         let material_changes = needs_full_layout
+            || this.renewed_layer_unseen
             || native_view_layout.changes_shown_materials(&this)
             || this.native_window().inLiveResize();
         let metal_frames = match &this.frame_source {
@@ -2617,6 +2671,7 @@ impl MacWindow {
             this.last_present_deferred = false;
             let native_view_layout = this.deferred_presents.supersede_all(native_view_layout);
             drop(this);
+            show_renewed_layer(&self.0);
             native_views::apply_layout(&self.0, native_view_layout);
             if needs_idle_park {
                 schedule_idle_park(&self.0);
@@ -2659,42 +2714,24 @@ impl MacWindow {
     }
 
     pub fn trim_memory_all() {
-        unsafe {
-            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            if app.is_null() {
-                return;
+        for window_state in app_window_states(normal_window_state) {
+            let Some(mut lock) = window_state.try_lock() else {
+                continue;
+            };
+            if lock.closed.load(Ordering::Acquire)
+                || lock.in_frame_callback
+                || lock.in_commit_frame
+                || lock.in_link_step
+            {
+                continue;
             }
-            let windows: *mut AnyObject = msg_send![app, windows];
-            if windows.is_null() {
-                return;
+            let hidden = !lock.is_occlusion_visible()
+                || lock.native_window().isMiniaturized()
+                || !lock.native_window().isVisible();
+            if hidden {
+                lock.park_drawables();
             }
-            let count: NSUInteger = msg_send![windows, count];
-            let mut states = Vec::with_capacity(count as usize);
-            for i in 0..count {
-                let window: *mut AnyObject = msg_send![windows, objectAtIndex:i];
-                if let Some(window_state) = normal_window_state(window) {
-                    states.push(window_state);
-                }
-            }
-            for window_state in states {
-                let Some(mut lock) = window_state.try_lock() else {
-                    continue;
-                };
-                if lock.closed.load(Ordering::Acquire)
-                    || lock.in_frame_callback
-                    || lock.in_commit_frame
-                    || lock.in_link_step
-                {
-                    continue;
-                }
-                let hidden = !lock.is_occlusion_visible()
-                    || lock.native_window().isMiniaturized()
-                    || !lock.native_window().isVisible();
-                if hidden {
-                    lock.park_drawables();
-                }
-                lock.renderer.trim_unused_memory();
-            }
+            lock.renderer.trim_unused_memory();
         }
     }
 
@@ -3726,6 +3763,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn recover_frame_source(&self) -> bool {
+        show_renewed_layer(&self.0);
         let mut lock = self.0.lock();
         if !renderer_health::may_recover(&lock) {
             return false;
@@ -3740,7 +3778,16 @@ impl PlatformWindow for MacWindow {
             lock.last_frame_at = std::time::Instant::now();
         }
         let schedules_commit = unparked && lock.commit_request.request();
+        if matches!(lock.frame_source, FrameSource::Metal(_)) {
+            lock.present_mode.detached();
+        }
         lock.stop_display_link();
+        if lock
+            .silent_links
+            .needs_new_layer(std::time::Instant::now())
+        {
+            lock.renew_layer();
+        }
         lock.start_display_link(&self.0);
         let armed = lock.frame_source_running() || lock.commit_request.is_pending();
         if armed {
@@ -3983,7 +4030,14 @@ impl PlatformWindow for MacWindow {
     }
 
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
-        None
+        Some(gpui::GpuSpecs {
+            device_name: self.0.lock().renderer.device_name(),
+            ..Default::default()
+        })
+    }
+
+    fn gpu_frame_failures(&self) -> Option<gpui::GpuFrameFailures> {
+        Some(renderer::gpu_frame_failures())
     }
 
     fn debug_state(&self) -> serde_json::Value {
@@ -4754,6 +4808,51 @@ unsafe fn window_state_of(window: *mut AnyObject) -> Option<Rc<Mutex<MacWindowSt
     }
 }
 
+fn app_window_states(
+    state_of: unsafe fn(*mut AnyObject) -> Option<Rc<Mutex<MacWindowState>>>,
+) -> Vec<Rc<Mutex<MacWindowState>>> {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return Vec::new();
+        }
+        let windows: *mut AnyObject = msg_send![app, windows];
+        if windows.is_null() {
+            return Vec::new();
+        }
+        let count: NSUInteger = msg_send![windows, count];
+        (0..count)
+            .filter_map(|index| {
+                let window: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+                state_of(window)
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn push_refresh_intervals() {
+    for window_state in app_window_states(window_or_panel_state) {
+        let Some(lock) = window_state.try_lock() else {
+            continue;
+        };
+        if let FrameSource::Metal(metal_frames) = &lock.frame_source
+            && (metal_frames.is_attached() || metal_frames.is_in_gesture_mode())
+        {
+            metal_frames.set_refresh_interval(gesture_present::refresh_interval(&lock));
+        }
+    }
+}
+
+unsafe fn window_or_panel_state(window: *mut AnyObject) -> Option<Rc<Mutex<MacWindowState>>> {
+    unsafe {
+        if !window.is_null() && msg_send![window, isKindOfClass: PANEL_CLASS] {
+            window_state_if_set(&*window)
+        } else {
+            normal_window_state(window)
+        }
+    }
+}
+
 unsafe fn normal_window_state(window: *mut AnyObject) -> Option<Rc<Mutex<MacWindowState>>> {
     if window.is_null() {
         return None;
@@ -4809,6 +4908,17 @@ pub(crate) fn refuse_display_links(window: &dyn PlatformWindow) -> Result<()> {
 }
 
 #[cfg(feature = "test-support")]
+pub(crate) fn keep_link_drawables(window: &dyn PlatformWindow, count: usize) -> Result<()> {
+    test_window_state(window)?.lock().kept_link_drawables.0 = count;
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn kept_link_drawables(window: &dyn PlatformWindow) -> Result<usize> {
+    Ok(test_window_state(window)?.lock().kept_link_drawables.1.len())
+}
+
+#[cfg(feature = "test-support")]
 pub(crate) fn switch_off_frame_fallback(window: &dyn PlatformWindow) -> Result<()> {
     test_window_state(window)?.lock().frame_fallback_off = true;
     Ok(())
@@ -4820,8 +4930,34 @@ pub(crate) fn frame_fallback_served(window: &dyn PlatformWindow) -> Result<u32> 
 }
 
 #[cfg(feature = "test-support")]
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(feature = "test-support")]
+pub(crate) fn wait_for_group_drawables(
+    window: &dyn PlatformWindow,
+    scene: &gpui::Scene,
+) -> Result<()> {
+    let groups = scene.composited_groups();
+    let state = test_window_state(window)?;
+    let state = state.lock();
+    if !groups.is_empty()
+        && !state.drawable_parking.is_parked()
+        && !state.renderer.records_frames()
+        && let Some(main) = state.renderer.layer()
+    {
+        let give_up = std::time::Instant::now() + HANG_GUARD;
+        anyhow::ensure!(
+            state
+                .composited_groups
+                .wait_for_fetches(&groups, main, give_up),
+            "a group's layer gave no drawable"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
 pub(crate) fn wait_for_drawable(window: &dyn PlatformWindow) -> Result<()> {
-    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
     let state = test_window_state(window)?;
     let state = state.lock();
     let frame_drawable::Fetch::Layer(layer) = frame_drawable::layer_to_fetch(&state) else {
@@ -5243,7 +5379,8 @@ extern "C" fn handle_key_event(
                 || (key_down_event.keystroke.key_char.is_none()
                     && !key_down_event.keystroke.modifiers.control
                     && !key_down_event.keystroke.modifiers.function
-                    && !key_down_event.keystroke.modifiers.platform)
+                    && !key_down_event.keystroke.modifiers.platform
+                    && !crate::fast::ime_key::navigation_key_skips_ime(key))
             {
                 {
                     let mut lock = window_state.as_ref().lock();
@@ -6664,6 +6801,13 @@ fn metal_frame(
         return;
     };
     let metal_frames = metal_frames.clone();
+    #[cfg(feature = "test-support")]
+    if lock.kept_link_drawables.1.len() < lock.kept_link_drawables.0 {
+        lock.kept_link_drawables.1.push(update.drawable());
+        drop(lock);
+        metal_frames.retry_update();
+        return;
+    }
     if layout_writes::in_layout_or_display_callback() || !lock.update_can_draw(&update.drawable()) {
         drop(lock);
         metal_frames.retry_update();
@@ -6702,6 +6846,7 @@ fn metal_frame(
     let used_drawable = !discarded && lock.renderer.set_frame_drawable(None).is_none();
     let paused = metal_frames.end_update(used_drawable, requested || discarded);
     lock.present_mode.note_link_frame(std::time::Instant::now());
+    lock.silent_links.link_frame();
     if paused {
         schedule_link_detach(&mut lock, window_state);
     }
@@ -6868,15 +7013,15 @@ extern "C" fn attributed_substring_for_proposed_range(
         {
             unsafe { actual_range.write(NSRange::from(adjusted)) };
         }
-        unsafe {
-            let string: *mut AnyObject = msg_send![class!(NSAttributedString), alloc];
-            let string: *mut AnyObject =
-                msg_send![string, initWithString: ns_string(&selected_text)];
-            Some(string)
-        }
+        Some(autoreleased_attributed_string(&selected_text))
     })
     .flatten()
     .unwrap_or(ptr::null_mut::<AnyObject>())
+}
+
+fn autoreleased_attributed_string(text: &str) -> *mut AnyObject {
+    let string = NSAttributedString::from_nsstring(&NSString::from_str(text));
+    Retained::autorelease_ptr(string).cast()
 }
 
 extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, selector: Sel) {
@@ -7294,7 +7439,7 @@ fn paces_with_metal_frames(metal_available: bool, films_while_hidden: bool) -> b
     metal_available && !films_while_hidden
 }
 
-fn display_id_for_screen(screen: *mut AnyObject) -> Option<CGDirectDisplayID> {
+pub(crate) fn display_id_for_screen(screen: *mut AnyObject) -> Option<CGDirectDisplayID> {
     if screen.is_null() {
         return None;
     }
@@ -7480,9 +7625,15 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
 }
 
 #[cfg(test)]
+fn test_pasteboard() -> Retained<objc2_app_kit::NSPasteboard> {
+    let name = format!("dev.gpui.test.{}", uuid::Uuid::new_v4());
+    objc2_app_kit::NSPasteboard::pasteboardWithName(&NSString::from_str(&name))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    use objc2_app_kit::NSPasteboardTypeString;
 
     #[test]
     fn an_occluded_burst_keeps_frame_demand_without_polling_an_absent_link() {
@@ -7528,9 +7679,20 @@ mod tests {
     }
 
     #[test]
+    fn the_attributed_substring_goes_with_its_autorelease_pool() {
+        let substring = autoreleasepool(|_| {
+            let string = autoreleased_attributed_string("hello").cast::<NSAttributedString>();
+            let string = unsafe { Retained::retain(string) }.expect("an attributed string");
+            assert_eq!(string.string().to_string(), "hello");
+            objc2::rc::Weak::from_retained(&string)
+        });
+        assert!(substring.load().is_none(), "the substring leaked");
+    }
+
+    #[test]
     fn text_drag_writes_a_plain_string_item() {
         autoreleasepool(|_| {
-            let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+            let pasteboard = test_pasteboard();
             pasteboard.clearContents();
             let text = "dragged héllo 🦀";
             let writer = text_drag_writer(text);

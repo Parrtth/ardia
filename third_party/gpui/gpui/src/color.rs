@@ -27,9 +27,9 @@ pub fn swap_rgba_pa_to_bgra(color: &mut [u8]) {
     color.swap(0, 2);
     if color[3] > 0 {
         let a = color[3] as f32 / 255.;
-        color[0] = (color[0] as f32 / a) as u8;
-        color[1] = (color[1] as f32 / a) as u8;
-        color[2] = (color[2] as f32 / a) as u8;
+        color[0] = (color[0] as f32 / a + 0.5) as u8;
+        color[1] = (color[1] as f32 / a + 0.5) as u8;
+        color[2] = (color[2] as f32 / a + 0.5) as u8;
     }
 }
 
@@ -135,11 +135,8 @@ impl Rgba {
 
 impl From<Rgba> for u32 {
     fn from(rgba: Rgba) -> Self {
-        let r = (rgba.r * 255.0) as u32;
-        let g = (rgba.g * 255.0) as u32;
-        let b = (rgba.b * 255.0) as u32;
-        let a = (rgba.a * 255.0) as u32;
-        (r << 24) | (g << 16) | (b << 8) | a
+        let Rgba { r, g, b, a } = rgba;
+        u32::from_be_bytes([r, g, b, a].map(|channel| (channel * 255.0).round() as u8))
     }
 }
 
@@ -1073,5 +1070,32 @@ mod tests {
         };
         assert!((color.opacity(0.5).a - 0.4).abs() < 1e-6);
         assert_eq!(color.opacity(2.0).a, 0.8);
+    }
+
+    #[test]
+    fn test_hex_round_trips_through_hsla() {
+        for hex in [0x3b82f6ff, 0x000001ff, 0xf5f5f5ff, 0x12345678] {
+            assert_eq!(u32::from(Rgba::from(Hsla::from(rgba(hex)))), hex);
+        }
+    }
+
+    #[test]
+    fn test_hex_saturates_out_of_range_channels() {
+        let color = Rgba {
+            r: 1.5,
+            g: -0.5,
+            b: 0.0,
+            a: 1.0,
+        };
+        assert_eq!(u32::from(color), 0xff0000ff);
+    }
+
+    #[test]
+    fn test_unpremultiply_keeps_white() {
+        for alpha in 1..=u8::MAX {
+            let mut pixel = [alpha; 4];
+            swap_rgba_pa_to_bgra(&mut pixel);
+            assert_eq!(pixel, [u8::MAX, u8::MAX, u8::MAX, alpha]);
+        }
     }
 }

@@ -81,7 +81,7 @@ fn merge_all_windows_is_disabled_when_incognito_is_key() {
 }
 
 #[test]
-fn per_site_adaptive_dark_mode_is_disabled_when_incognito_is_key() {
+fn per_site_adaptive_dark_mode_and_pinning_are_disabled_when_incognito_is_key() {
     let h = Harness::new("menu-marks");
     h.settings(SettingsPatch::new().set("appearance", "dark"));
     for kind in [WindowKind::Main, WindowKind::Incognito] {
@@ -94,13 +94,19 @@ fn per_site_adaptive_dark_mode_is_disabled_when_incognito_is_key() {
             })
             .unwrap();
         h.pump();
-        let command = "toggleAdaptiveDarkModeForSite";
         let private = kind == WindowKind::Incognito;
-        assert_eq!(
-            h.app.menu_marks(&h.state()).is_disabled(command, None),
-            private
-        );
-        assert_eq!(h.app.command_enabled(command, None), !private);
+        for command in [
+            "toggleAdaptiveDarkModeForSite",
+            "togglePin",
+            "togglePinnedRow",
+        ] {
+            assert_eq!(
+                h.app.menu_marks(&h.state()).is_disabled(command, None),
+                private,
+                "{command}"
+            );
+            assert_eq!(h.app.command_enabled(command, None), !private, "{command}");
+        }
     }
 }
 

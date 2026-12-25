@@ -8,6 +8,7 @@ import com.ardia.android.core.CoreStore
 import com.ardia.android.filtering.AndroidBlocking
 import com.ardia.android.media.NowPlaying
 import com.ardia.android.media.carryEngineMediaSettings
+import com.ardia.android.media.isSplit
 import com.ardia.android.media.mediaSettingsOf
 import com.ardia.android.reading.Reading
 import com.ardia.android.telemetry.Counted
@@ -486,18 +487,7 @@ class Browser(
         savedState: ByteArray? = null,
     ): String? {
         if (!incognitoGate.admits(isPrivate)) return null
-        val insertAfter = if (!isPrivate && tab(after)?.isPrivate == true) null else after
-        val request = OpenRequest(
-            url = url,
-            title = title,
-            origin = origin,
-            isPrivate = isPrivate,
-            after = insertAfter,
-            selecting = select,
-            spaceId = spaceId.takeUnless { isPrivate },
-            received = null,
-            pinnedKey = null,
-        )
+        val request = newTabRequest(url, title, origin, isPrivate, select, after, spaceId, store.snapshot.value)
         val change = store.apply(TabAction.Open(request)) ?: return null
         val opened = change.opened ?: return null
         NativeTelemetry.countPublic(Counted.TabsOpened, opened.isPrivate)
@@ -1126,3 +1116,24 @@ fun TabsSnapshot.selected(): Tab? = selectedId?.let { id -> open.firstOrNull { i
 fun Int.toHexColor(): String = String.format("#%06X", this and 0xFFFFFF)
 
 fun parseTone(hex: String?): Int? = hex?.let { runCatching { Color.parseColor(it) }.getOrNull() }
+
+internal fun newTabRequest(
+    url: String,
+    title: String?,
+    origin: TabOrigin,
+    isPrivate: Boolean,
+    select: Boolean,
+    after: String?,
+    spaceId: String?,
+    snapshot: TabsSnapshot,
+): OpenRequest = OpenRequest(
+    url = url,
+    title = title,
+    origin = origin,
+    isPrivate = isPrivate,
+    after = after.takeUnless { !isPrivate && snapshot.privates.any { tab -> tab.id == it } },
+    selecting = select,
+    spaceId = if (isPrivate) null else spaceId ?: snapshot.spaces.current.takeIf { snapshot.spaces.isSplit() },
+    received = null,
+    pinnedKey = null,
+)

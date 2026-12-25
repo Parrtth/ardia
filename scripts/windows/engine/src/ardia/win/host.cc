@@ -41,8 +41,10 @@
 #include "base/no_destructor.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/current_thread.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
+#include "base/win/current_module.h"
 #include "base/win/windows_version.h"
 #include "chrome/browser/ardia/ac_container_partitions.h"
 #include "chrome/browser/browser_process.h"
@@ -118,9 +120,9 @@ HWND ParentOfId(uint64_t window_handle) {
   return reinterpret_cast<HWND>(static_cast<uintptr_t>(window_handle));
 }
 
-bool InPartition(content::WebContents* contents, const std::string& container) {
+bool ClaimPage(content::WebContents* contents, const std::string& container) {
   return contents &&
-         ardia::IsInRequestedPartition(
+         ardia::ClaimPageForContainer(
              Profile::FromBrowserContext(contents->GetBrowserContext()),
              container, contents);
 }
@@ -570,6 +572,18 @@ void HostNotesOfferInserted() {
   Host::Get()->OfferInserted();
 }
 
+void CALLBACK MoveLoopStarting(HWINEVENTHOOK hook,
+                               DWORD event,
+                               HWND window,
+                               LONG object,
+                               LONG child,
+                               DWORD thread,
+                               DWORD time) {
+  if (base::CurrentThread::Get()->ApplicationTasksAllowedInNativeNestedLoop()) {
+    base::CurrentThread::ScopedAllowApplicationTasksInNativeNestedLoop wake;
+  }
+}
+
 }
 
 void Host::Start() {
@@ -586,6 +600,10 @@ void Host::Start() {
   g_ardia_win_prompt_window = &PromptWindow;
   g_ardia_win_open_as_offer = &HostOpensAsOffer;
   g_ardia_win_offer_inserted = &HostNotesOfferInserted;
+  move_loop_hook_ = ::SetWinEventHook(
+      EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZESTART, CURRENT_MODULE(),
+      &MoveLoopStarting, ::GetCurrentProcessId(), ::GetCurrentThreadId(),
+      WINEVENT_INCONTEXT);
   g_ardia_linux_unhandled_key = [](
       content::WebContents* contents,
       const input::NativeWebKeyboardEvent& event) {
@@ -626,6 +644,10 @@ void Host::Start() {
 }
 
 void Host::Stop() {
+  if (move_loop_hook_) {
+    ::UnhookWinEvent(move_loop_hook_);
+    move_loop_hook_ = nullptr;
+  }
   g_ardia_linux_unhandled_key = nullptr;
   ardia::desktop::UninstallDesktopExtensionInstallPrompt();
   while (!parents_.empty()) {
@@ -886,7 +908,7 @@ void Host::CreateTab(base::DictValue args, HWND parent, Reply reply) {
   std::string container = Text(args, "container");
   const bool names_partition = args.Find("container") != nullptr;
   content::WebContents* existing = Find(key);
-  if (existing && names_partition && !InPartition(existing, container)) {
+  if (existing && names_partition && !ClaimPage(existing, container)) {
     std::move(reply).Run(Error("the tab belongs to another container"));
     return;
   }
@@ -896,7 +918,7 @@ void Host::CreateTab(base::DictValue args, HWND parent, Reply reply) {
       std::move(reply).Run(Error("the offered tab is gone"));
       return;
     }
-    if (names_partition && !InPartition(existing, container)) {
+    if (names_partition && !ClaimPage(existing, container)) {
       std::move(reply).Run(Error("the offered tab belongs to another container"));
       return;
     }
@@ -971,7 +993,7 @@ void Host::CreateTabInProfile(std::string key,
   }
   profile_names_[profile] = profile_name;
   if (content::WebContents* existing = Find(key)) {
-    if (names_partition && !InPartition(existing, container)) {
+    if (names_partition && !ClaimPage(existing, container)) {
       std::move(reply).Run(Error("the tab belongs to another container"));
       return;
     }
@@ -1232,6 +1254,13 @@ void Host::DispatchExtensionViewOp(HostedExtensionView& hosted,
   if (op == "hasLiveFrame") {
     std::move(reply).Run(base::Value(
         ardia::desktop::HasLiveDesktopFrame(hosted.view->contents(), args)));
+    return;
+  }
+  if (op == "setPopupMaxHeight") {
+    const int height = args.FindInt("height").value_or(0);
+    std::move(reply).Run(base::Value(hosted.view->SetMaximumHeight(height)
+                                         ? Ok()
+                                         : Error("bad arguments")));
     return;
   }
   std::move(reply).Run(base::Value(Error("unsupported")));

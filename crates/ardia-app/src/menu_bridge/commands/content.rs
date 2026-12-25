@@ -9,7 +9,7 @@ use ardia_ui::pages::PageKind;
 use ardia_ui::{HostCommand, PageCommand, UiHost};
 
 use super::CommandTarget;
-use crate::coordinator::AppCoordinator;
+use crate::coordinator::{AppCoordinator, ShellEffect};
 use crate::menu_bridge::{
     CommandOutcome, IDC_CARET_BROWSING_TOGGLE, IDC_TASK_MANAGER, REPORT_PROBLEM_URL,
 };
@@ -295,7 +295,7 @@ impl AppCoordinator {
                 ran
             }
             Command::CopyDiagnostics => {
-                self.copy_text(self.diagnostics());
+                self.effect(ShellEffect::CopyDiagnostics(self.diagnostics()));
                 ran
             }
             Command::ReleaseNotes => self.open_release_notes(window),

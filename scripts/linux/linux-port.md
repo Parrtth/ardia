@@ -510,6 +510,12 @@ shared document names). The GPUI app keeps its documents in `${XDG_DATA_HOME:-~/
 `InitializeLinuxLaunchConfig` (`ac_launch_switches_linux.cc`) is the one place Linux reads the environment.
 Command-line switches win over it.
 
+For a child process it does one thing: `ac_linux_core_dump_policy.h` takes the process's memory out of the system's core
+dumps (`/proc/self/coredump_filter`). A page reserves over 1 TB of address space, so with `systemd-coredump` a crashed one
+kept running for minutes and filled the disk (#14134). Each process sets this for itself, so one that starts late or again
+is covered too (#14222). The main process is never changed here. `ARDIA_CORE_DUMPS=full` turns it off, a setting that asks
+for more than the kernel's default stays, and a setting that can't be read or written is left as it is.
+
 | Variable | Effect |
 | --- | --- |
 | `ARDIA_BACKGROUND=1` | Becomes the background switch. Background instances never take focus, refuse print, save and DevTools and answer file choosers without a dialog. They never ask polkit. |
@@ -1079,8 +1085,9 @@ command ([linux-ci.md](linux-ci.md) › Linux releases).
     which the runtime lacks: set it in the desktop's settings (#3643). The bundle has no remote, so `flatpak update`
     doesn't see new releases until Ardia is on Flathub (#3645, the submission kit is [flathub.md](flathub.md));
     existing bundle installs keep their disabled origin after publication and need to migrate to Flathub
-    ([flathub.md](flathub.md) › What changes in Ardia) before `flatpak update` updates them. The polkit reauthentication action can't be installed
-    from a Flatpak, so revealing saved passwords falls back to the login password.
+    ([flathub.md](flathub.md) › What changes in Ardia) before `flatpak update` updates them. Saving the
+    Recovery Kit, showing the sync code and words, showing, editing, deleting and exporting saved passwords and
+    showing card numbers don't work in the Flatpak (#15604). Saved passwords are still filled in on websites.
 
   `scripts/linux/flatpak-install-test.sh <bundle>` installs the bundle as an ordinary user in privileged
   `ubuntu:24.04` and `fedora:43` containers: the runtime comes from Flathub, the ref is `app/dev.ardia.Ardia/x86_64/stable`
@@ -2067,6 +2074,8 @@ longer reached from the GPUI app.
   blocking listener: first tab paint was about 3.8 s instead of 2.0 s on an existing profile. The smoke test's
   `content-blocker` check fails a package whose `js/background.js` lacks this delay or the 600 s update delay after
   launch, or whose blocker has no seed that `js/start.js` loads.
+  An update from blocker version `1.77.4b45` or later with an unchanged `compiledMagic` builds this engine again from the
+  compiled lists it already has and compiles only My filters again; any other update compiles every list again (#14930).
 
 ### Memory Saver
 
@@ -2090,6 +2099,12 @@ longer reached from the GPUI app.
   `PageDiscardingHelper`'s own discard. The answer is `[]` when the tab slept, Chrome's `CannotDiscardReason` codes
   when something kept it, and `[-1]` when Chrome's performance manager has no page for it. The hidden time must be
   0 to 7 days. Test: `engine/ardiacore-linux/tests/test_tab_sleep.py`.
+- **What keeps a tab awake.** `ac_linux_kept_awake.cc` adds what Chrome doesn't check: a page that came from sending a
+  form (100), a leave warning on a page someone clicked or typed in (101), a running download (102), a live connection
+  (106), a held web lock (107) and an IndexedDB lock another page waits for (108). The app host passes it as the `kept_awake` hook, so it covers
+  `sleepIfHidden` and `sleepIfUnused`. Sleep Tab from the menu still overrides these, except for a page with a WebRTC call, which it refuses. A live connection counts for as
+  long as the page stays open, also after it closed. Uploads, event streams and long fetches have no signal yet
+  (#2050), and Chrome's own timer doesn't ask yet (#12657). Test: `engine/ardiacore-linux/tests/test_kept_awake.py`.
 - **Memory pressure.** Read from PSI, falling back to `MemAvailable`. Power state comes from UPower and
   power-profiles-daemon signals.
 
@@ -2666,14 +2681,17 @@ Mac leaves `source` out too when it doesn't know.
 
 ### A second launch beside a running Ardia
 
-If the AppImage launcher cannot start Chromium’s sandbox, it can still pass HTTP and HTTPS links to an
-already running Ardia. It checks for the control socket and for the engine’s retained `--ardia-hand-off-only`
-marker before invoking that mode. In `BasicStartupComplete` the engine checks the original arguments and
-uses the existing `ardia.lock` and control socket protocol. It always exits there, including if the browser
-quit. No renderer starts and no sandbox switch is added. An older engine, a missing socket, files or additional
-switches leave the sandbox refusal in place. Exit zero means the running browser accepted the links for
-processing. An opening rule can still cancel or redirect them. If the connection closes or the reply times out
-after sending, check the running browser before retrying. The launcher never resends an unconfirmed request.
+If the AppImage launcher cannot start Chromium’s sandbox, it can still pass HTTP and HTTPS links to an already running
+Ardia. It checks for the control socket and for the engine’s retained `--ardia-hand-off-only` marker before invoking
+that mode. In `BasicStartupComplete` the engine checks the original arguments, percent-encodes the non-ASCII
+characters after each host that the running Ardia refuses (`UNSAFE_RANGES` in `crates/ardia-app/src/links.rs`), with
+each invalid UTF-8 byte as U+FFFD, and uses the existing `ardia.lock` and control socket protocol. Nothing is sent if
+any link has no host, one of those characters or bytes before its path, or an ASCII space, control character or DEL
+anywhere. It always exits there, including if the browser quit. No renderer starts and no sandbox switch is added. An
+older engine, a missing socket, files or additional switches leave the sandbox refusal in place. Exit zero means the
+running browser accepted the links for processing. An opening rule can still cancel or redirect them. If the
+connection closes or the reply times out after sending, check the running browser before retrying. The launcher never
+resends an unconfirmed request.
 
 When the engine hosts the GPUI app, a second launch for the same data folder never becomes a second browser. A launch
 normally reaches the running browser through Chromium's process singleton, which hands over its command line as stock:

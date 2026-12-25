@@ -102,7 +102,10 @@ struct Owned(CfRef);
 
 impl Owned {
     fn new(value: CfRef) -> Option<Self> {
-        (!value.is_null()).then_some(Owned(value))
+        if value.is_null() {
+            return None;
+        }
+        Some(Owned(value))
     }
 }
 
@@ -266,7 +269,8 @@ extern "C" fn refresh_from_source(_context: *mut c_void) {
 
 extern "C" fn refresh_memory_pressure_from_source(_context: *mut c_void) {
     if let Some(hub) = crate::system_state::WatchHub::existing() {
-        hub.refresh_memory_pressure(read_memory_pressure_only());
+        let pressure = read_memory_pressure_only();
+        hub.refresh_memory(|state| state.memory_pressure = pressure);
     }
 }
 
@@ -371,6 +375,13 @@ pub(crate) fn start_notifications() -> bool {
     std::mem::forget(observer);
     std::mem::forget(low_power_block);
     true
+}
+
+#[cfg(test)]
+#[test]
+fn a_missing_value_is_never_released() {
+    assert!(Owned::new(std::ptr::null()).is_none());
+    assert!(cf_string(c"Type").is_some());
 }
 
 #[cfg(test)]

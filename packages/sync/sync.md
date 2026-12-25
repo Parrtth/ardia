@@ -236,7 +236,7 @@ revoked authorization follow the access flow. Background
 cycles can renew silently and must never open a sign-in prompt.
 
 On the Mac, Settings › General › Sync offers **Use Google Drive…** next to **Choose Folder…**.
-On Android, Settings › Sync With Mac offers the same choice in setup and when changing the sync
+On Android, Settings › Sync With Computer offers the same choice in setup and when changing the sync
 location. The Android choice uses the existing lab build switch. The Mac shows the choice in builds
 with its OAuth client configured and `ARDIA_GOOGLE_DRIVE_MAC_LAB=1` at build time. In both apps the same Google account and recovery phrase identify
 the chain. To move from iCloud Drive, turn off sync on the Mac, start a fresh Drive chain there, then
@@ -653,6 +653,10 @@ Saved passwords are Chrome's (its password manager).
   Chrome never clears undecryptable passwords when `--user-data-dir` is set, which ArdiaHost always sets), and the
   engine refuses to read at all with that feature on. A store error, the profile going away mid-read, no reply within
   30 s or a malformed entry all give `null`, so the cycle skips passwords and nothing is tombstoned.
+- **Refused writes rest.** If the engine refuses every password a cycle tries to write, the cycle doesn't wait for them to
+  land. After three such cycles in a row it leaves the same changes alone for ten minutes. They stay waiting and aren't
+  lost. Sync Now, a restart or a newer change from another device tries at once. Passwords saved here go out meanwhile;
+  before, each refused cycle kept them back for 30 s, longer than the 15 s to the next one.
 - **Passwordless logins.** Chrome can successfully read an empty stored password blob. Omitting that login from
   a successful read would tell Sync to delete it on other devices. The engine returns `"passwordless": true`
   without a password for these rows, excluding blocked sites and federated sign-ins. When the selected copy is
@@ -763,7 +767,7 @@ Settings › General › Sync. Dia puts sync in Account › Sync, with the secti
     whole cycle has completed against the new folder, so every owed snapshot and every write queued while the folder
     was gone has landed.
   - **Connect Another Device…** shows the steps for the other Mac and a QR code of the phrase: the
-    iPhone app scans it (Sync With Mac), or the iPhone's camera copies it to paste on another Mac with Universal
+    iPhone app scans it (Sync With Computer), or the iPhone's camera copies it to paste on another Mac with Universal
     Clipboard. It also has Show
     Words and Copy Words. Dia's version is an OTP between signed-in devices, which needs its
     server.

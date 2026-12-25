@@ -72,7 +72,9 @@ anything when it is still running or another program keeps its files from being 
 starts it again. A program that only reads them and allows a replacement, such as a virus scanner, doesn't stop it: for a file
 somebody has open, it checks that Windows opens it for replacing and would delete a temporary second name for it, which
 Windows refuses for a running program, and it never marks the real file (#11298). Setup closes programs that use its files
-only when one of them blocks a program file. When it stops, it opens Ardia again on the version it had, unless Windows
+only when one of them blocks a program file. Windows can't close Ardia for it, because Ardia's helper processes have no window to
+close. So when a person opens the setup by hand while Ardia runs from that folder, it asks them to quit Ardia first (#15013). It
+doesn't close Ardia's window itself: that loses unsaved text without a question (#14416). When an update from inside Ardia stops, it opens Ardia again on the version it had, unless Windows
 is shutting down or Ardia's main process still runs from that folder, which it asks Windows (WMI) (#14181). Before it replaces a file, every install
 unpacks `Ardia.exe`, `ArdiaApp.dll`, `chrome_elf.dll` and `chrome.dll` to its temporary folder and opens each as an image
 section (`CreateFileMappingW` with `SEC_IMAGE`), which runs no code. If that fails with an app-control error (4551 and its
@@ -237,6 +239,10 @@ The bullets below that name the React Native app describe what it did, for an up
   The launch log records each request and why a request was skipped ("menu: …"), and `page_focus_return_requests_after_menu` counts the requests, including ones a focused app field or a later foreground change refuses. The self-check holds a real confirm and a real menu on both
   threads and checks that a page loads only in the first case; `dialog_pages_asked` and `dialog_pages_stalled` count
   pages asked while a dialog or a menu was open and how many hadn't loaded 10 s later.
+- Moving or resizing any window on the UI thread, Settings included, keeps every page running (#15321): `Host::Start`
+  hooks `EVENT_SYSTEM_MOVESIZESTART`, and `MoveLoopStarting` in `host.cc` opens and closes Chromium's native loop scope
+  at once. That is enough to make its message pump wake through window messages until its own loop runs again, and
+  nothing is left held if the window closes mid-drag. A loop entered from inside a Chromium task is left alone.
 - A launch while the previous Ardia on the same profile is still closing waits for it to end (up to 45 s) instead of
   handing its command line to a browser that is shutting down, or starting a second browser on the same profile once
   that one has let go of Chromium's process singleton (which happens before its shutdown is over: the old process

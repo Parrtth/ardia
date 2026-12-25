@@ -22,6 +22,7 @@ pub(crate) mod error_scopes;
 pub mod font_weights;
 pub(crate) mod frame;
 pub(crate) mod globals;
+pub(crate) mod late_fonts;
 pub(crate) mod layers;
 pub(crate) mod limits;
 pub(crate) mod pass_state;

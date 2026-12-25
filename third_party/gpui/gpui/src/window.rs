@@ -12,11 +12,11 @@ use crate::{
     Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations,
     DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, DrawPhases,
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, InputHandler, InputLatencySample, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    GlyphId, GpuFrameFailures, GpuSpecs, Hsla, InputHandler, InputLatencySample, InputPreference,
+    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
     PresentationHealth, Priority, PromptButton, PromptLevel, Quad, Radians, Render,
     RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
     SMOOTH_SVG_SCALE_FACTOR, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
@@ -409,6 +409,10 @@ slotmap::new_key_type! {
 
 thread_local! {
     static MOUSE_DOWN_SERIAL: Cell<u64> = const { Cell::new(0) };
+}
+
+fn note_mouse_down() {
+    MOUSE_DOWN_SERIAL.with(|serial| serial.set(serial.get().wrapping_add(1)));
 }
 
 #[allow(missing_docs)]
@@ -2637,6 +2641,7 @@ pub struct Window {
     foreign_window_shades: Vec<ForeignWindowShade>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
+    pub(crate) hitbox_shift: crate::fast::hitbox_shift::HitboxShift,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2800,6 +2805,15 @@ const MIN_PAINT_SCALE: f32 = 1e-3;
 
 /// Where [`Window::paint_image_mask`] keeps the alpha of an image's frame in
 /// the monochrome atlas.
+fn spread_corner_radius(radius: Pixels, spread: Pixels) -> Pixels {
+    let growth = if radius < spread {
+        1. + (radius / spread - 1.).powi(3)
+    } else {
+        1.
+    };
+    (radius + spread * growth).max(Pixels::ZERO)
+}
+
 fn image_atlas_params(
     image: &RenderImage,
     frame_index: usize,
@@ -3173,6 +3187,7 @@ impl Window {
     ) -> Result<Self> {
         let WindowOptions {
             window_bounds,
+            restore_position,
             titlebar,
             focus,
             show,
@@ -3227,6 +3242,7 @@ impl Window {
             handle,
             WindowParams {
                 bounds: window_bounds.get_bounds(),
+                restore_position,
                 titlebar,
                 kind,
                 is_movable,
@@ -4044,6 +4060,7 @@ impl Window {
             foreign_window_shades: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
+            hitbox_shift: Default::default(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
@@ -4552,6 +4569,14 @@ impl Window {
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
     }
 
+    #[allow(missing_docs)]
+    pub fn focused_element_left_the_frame(&self) -> bool {
+        self.focus_lost_path.last().is_some_and(|leaf| {
+            let still_drawn = self.rendered_frame.dispatch_tree.focusable_node_id(*leaf);
+            still_drawn.is_none() && self.focus.is_none_or(|focused| focused == *leaf)
+        })
+    }
+
     /// While focus-lost listeners are being dispatched, returns the closest ancestor of the
     /// previously focused element that can still receive focus, making it a suitable target
     /// for focus restoration. Returns `None` at all other times, or when no such ancestor exists.
@@ -4715,6 +4740,11 @@ impl Window {
     /// after it has been closed
     pub fn window_bounds(&self) -> WindowBounds {
         self.platform_window.window_bounds()
+    }
+
+    #[allow(missing_docs)]
+    pub fn confirm_window_bounds(&self) {
+        self.platform_window.confirm_window_bounds();
     }
 
     pub(crate) fn last_window_bounds(&self) -> WindowBounds {
@@ -5594,10 +5624,7 @@ impl Window {
 
     /// Determine the display on which the window is visible.
     pub fn display(&self, cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
-        cx.platform
-            .displays()
-            .into_iter()
-            .find(|display| Some(display.id()) == self.display_id)
+        cx.platform.known_display(self.display_id?)
     }
 
     /// Show the platform character palette.
@@ -8464,6 +8491,15 @@ impl Window {
     }
 
     #[allow(missing_docs)]
+    pub fn with_replayed_scroll<R>(&mut self, prepaint: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_prepaint();
+        let outer = mem::replace(&mut self.fast_layers.replay_scrolls, true);
+        let result = prepaint(self);
+        self.fast_layers.replay_scrolls = outer;
+        result
+    }
+
+    #[allow(missing_docs)]
     pub fn with_scroll_blur<R>(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -8941,7 +8977,9 @@ impl Window {
                 corner_radii: Corners::default(),
                 color: shadow.color.opacity(opacity),
                 shape_bounds,
-                shape_corner_radii: corner_radii.scale(scale_factor),
+                shape_corner_radii: corner_radii
+                    .map(|radius| spread_corner_radius(*radius, shadow.spread_radius))
+                    .scale(scale_factor),
                 inset: false.into(),
                 knockout,
             });
@@ -8969,15 +9007,8 @@ impl Window {
                 continue;
             }
             let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
-            // Clamp at zero so a large spread can't produce negative radii, which would
-            // break the SDF in the shader.
-            let zero = Pixels::ZERO;
-            let hole_corner_radii = Corners {
-                top_left: (corner_radii.top_left - shadow.spread_radius).max(zero),
-                top_right: (corner_radii.top_right - shadow.spread_radius).max(zero),
-                bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
-                bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
-            };
+            let hole_corner_radii =
+                corner_radii.map(|radius| spread_corner_radius(*radius, -shadow.spread_radius));
             self.next_frame.scene.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
@@ -10065,6 +10096,10 @@ impl Window {
         bounds
     }
 
+    pub(crate) fn layout_children(&self, layout_id: LayoutId) -> Vec<LayoutId> {
+        self.layout_engine.as_ref().unwrap().children(layout_id)
+    }
+
     /// This method should be called during `prepaint`. You can use
     /// the returned [Hitbox] during `paint` or in an event handler
     /// to determine whether the inserted hitbox was the topmost.
@@ -10074,7 +10109,9 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
 
         let content_mask = crate::fast::layers::input::hitbox_mask(self);
-        let (bounds, content_mask) = self.hitbox_geometry(bounds, content_mask);
+        let content_mask = self.hitbox_shift.clip(content_mask);
+        let (bounds, content_mask) =
+            self.hitbox_geometry(bounds + self.hitbox_shift.by, content_mask);
         let id = self.next_hitbox_id;
         self.next_hitbox_id = self.next_hitbox_id.next();
         let hitbox = Hitbox {
@@ -10474,7 +10511,7 @@ impl Window {
     #[profiling::function]
     fn dispatch_scoped_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         if matches!(event, PlatformInput::MouseDown(_)) {
-            MOUSE_DOWN_SERIAL.with(|serial| serial.set(serial.get().wrapping_add(1)));
+            note_mouse_down();
         }
         if let Some(result) = crate::fast::beyond_window::outside_press::dispatch(self, &event, cx)
         {
@@ -10890,6 +10927,7 @@ impl Window {
                 self.dispatch_mouse_event(&scroll_wheel, cx);
             }
             RecognizedTouchGesture::Tap { down, up } => {
+                note_mouse_down();
                 self.track_pointer(up.position);
                 cx.propagate_event = true;
                 self.dispatch_mouse_event(&down, cx);
@@ -12056,9 +12094,13 @@ impl Window {
     }
 
     /// Read information about the GPU backing this window.
-    /// Currently returns None on Mac and Windows.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
+    }
+
+    #[allow(missing_docs)]
+    pub fn gpu_frame_failures(&self) -> Option<GpuFrameFailures> {
+        self.platform_window.gpu_frame_failures()
     }
 
     /// Perform titlebar double-click action.
@@ -17232,6 +17274,43 @@ mod tests {
                     assert_eq!(hole.size, crate::Size::default(), "{message}");
                     assert_eq!(hole.origin.x.0.fract(), 0., "{message}");
                     assert_eq!(hole.origin.y.0.fract(), 0., "{message}");
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_shadow_spread_keeps_the_shape_of_corners(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(30.), px(40.)), size(px(80.), px(80.)));
+            for (radius, outward, expected) in [
+                (px(12.), px(0.), px(12.)),
+                (px(12.), px(8.), px(20.)),
+                (px(12.), px(-8.), px(4.)),
+                (px(12.), px(-16.), px(0.)),
+                (px(4.), px(8.), px(11.)),
+                (px(0.), px(8.), px(0.)),
+                (px(0.), px(-8.), px(0.)),
+            ] {
+                let radii = crate::Corners::all(radius);
+                let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red());
+                window.next_frame.scene.clear();
+                window.paint_drop_shadows(bounds, radii, &[shadow.clone().spread_radius(outward)]);
+                window.paint_inset_shadows(
+                    bounds,
+                    radii,
+                    &[shadow.spread_radius(-outward).inset()],
+                );
+                let scale = window.scale_factor();
+                let shadows = &window.next_frame.scene.shadows;
+                assert_eq!(shadows.len(), 2);
+                for shadow in shadows {
+                    assert_eq!(
+                        shadow.shape_corner_radii,
+                        crate::Corners::all(expected.scale(scale)),
+                        "scale={scale}, radius={radius:?}, outward={outward:?}, inset={}",
+                        shadow.inset.as_bool()
+                    );
                 }
             }
         });

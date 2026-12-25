@@ -157,6 +157,8 @@ impl Tx<'_> {
         }
         if let Some(opener) = opener {
             self.group_with_opener(&id, &opener, spec.background && !spec.opens_split);
+        } else if spec.source == NewTabSource::NewTabCommand {
+            self.join_current_group(&id, shown_before.as_ref());
         }
         if let Some(group) = spec.group.filter(|g| self.s.groups.contains_key(g)) {
             self.drop_into_group(group, vec![id.clone()])?;
@@ -218,7 +220,7 @@ impl Tx<'_> {
         }
     }
 
-    fn join_group(&mut self, group: &GroupId, id: &TabId) {
+    pub(super) fn join_group(&mut self, group: &GroupId, id: &TabId) {
         let Some(window) = self.s.groups.get(group).map(|g| g.window_id.clone()) else {
             return;
         };
@@ -259,7 +261,8 @@ impl Tx<'_> {
         if let Some((next, holder)) = crate::pin_share::handed_off(self.s, id) {
             self.out.changes.note_settled(self.s, &next);
             *self.s = next;
-            return self.activate(&holder);
+            self.activate(&holder);
+            return self.record_replaced_page(tab);
         }
         self.activate_in_place(id);
     }
@@ -290,6 +293,9 @@ impl Tx<'_> {
                 };
             }
             t.live.discarded = false;
+        }
+        if holder.is_some() {
+            self.record_replaced_page(Arc::clone(&tab));
         }
         let kind = self.s.windows.get(&tab.window_id).map(|w| w.kind);
         let leaving = self
@@ -746,8 +752,8 @@ impl Tx<'_> {
         let cosmetic = update.title.as_ref().is_some_and(|t| *t != tab.title)
             || update.favicon.as_ref().is_some_and(|f| *f != tab.favicon)
             || tile_icon;
-        let restore_taken =
-            matches!(update.engine_tab_id, Some(Some(_))) && tab.page.pending_restore().is_some();
+        let restore_taken = tab.page.pending_restore().is_some()
+            && (update.history_taken || matches!(update.engine_tab_id, Some(Some(_))));
         let gains_page = update.url.is_some() && !tab.page.has_page();
         let topics = if persisted || cosmetic || restore_taken || gains_page {
             Topics::TABS | Topics::LIVE

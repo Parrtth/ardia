@@ -17,6 +17,7 @@ use gpui::{
     ParentElement, SharedString, Styled, div, img, prelude::*,
 };
 
+use crate::content::load_color::LoadColors;
 use crate::host_data::MediaCapture;
 use crate::msg::Msg;
 use crate::primitives::controls::IconButton;
@@ -892,9 +893,12 @@ fn address(
             id: ElementId::Name(SharedString::from(format!("field-load:{}", tab.id))),
             loading: tab.live.loading,
             progress: tab.live.progress,
+            pace: crate::content::load_fill::Pace::Page {
+                navigation: tab.page.nav_seq,
+            },
             width: width.max(0.0),
             height: row.field,
-            color: field_load_color_on(c, ink.fill.unwrap_or(c.p.card)),
+            colors: field_load_colors_on(c, ink.fill.unwrap_or(c.p.card)),
             radius: row.field_radius,
         })
         .children(edge_motion::collapsing_badges(
@@ -1356,14 +1360,14 @@ pub fn tabs_toggle_icon(state: &ardia_state::BrowserState, window: &str) -> Icon
     }
 }
 
-pub fn field_load_color(c: &Chrome) -> Hsla {
+pub fn field_load_colors(c: &Chrome) -> LoadColors {
     if c.look.theme.custom.is_some()
         && let Some(color) = c.look.theme.power_up_color
     {
-        return hsla(color);
+        return LoadColors::custom(hsla(color));
     }
     if c.window.profile_id.is_incognito() {
-        return c.p.accent;
+        return LoadColors::single(c.p.accent);
     }
     let preset = c
         .state
@@ -1371,11 +1375,11 @@ pub fn field_load_color(c: &Chrome) -> Hsla {
         .map_or(ardia_theme::ProfileColor::Plum, |profile| {
             profile.color.preset()
         });
-    hsla(preset.spec().swatch)
+    LoadColors::preset(preset)
 }
 
-pub fn field_load_color_on(c: &Chrome, backdrop: Hsla) -> Hsla {
-    crate::content::load_color::legible_on(field_load_color(c), backdrop)
+pub fn field_load_colors_on(c: &Chrome, backdrop: Hsla) -> LoadColors {
+    field_load_colors(c).on(Some(backdrop))
 }
 
 pub const DIM_MOTION: std::time::Duration = crate::primitives::tokens::duration::BASE;

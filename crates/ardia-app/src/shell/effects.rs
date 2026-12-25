@@ -187,6 +187,10 @@ impl Shell {
             }
             ShellEffect::InstallMenu => self.menus.invalidate(),
             ShellEffect::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            ShellEffect::CopyDiagnostics(text) => {
+                let graphics = crate::graphics_report::lines(cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(format!("{text}\n{graphics}")));
+            }
             ShellEffect::CopyImage(png) => cx.write_to_clipboard(ClipboardItem::new_image(
                 &gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
             )),
@@ -356,6 +360,14 @@ impl Shell {
             }
             ShellEffect::DismissOverlay { window, generation } => {
                 crate::popup_host::dismiss_overlay(&self.coordinator, &window, generation, cx)
+            }
+            ShellEffect::InterruptHoverCards { window } => {
+                if let Some(handle) = self.coordinator.gpui_window(&window) {
+                    let _ = handle.update(cx, |_, native, cx| {
+                        ardia_ui::sidebar::hover_card::interrupt(window.as_str(), native, cx);
+                        ardia_ui::sidebar::strip_hover::interrupt(window.as_str(), native);
+                    });
+                }
             }
             ShellEffect::RunPageShortcut {
                 window,

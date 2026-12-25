@@ -26,7 +26,7 @@
     "crates/ardia-app/src/coordinator/pump.rs": ["note_store_update"],
     "crates/ardia-app/src/coordinator/quit.rs": ["continue_quit"],
     "crates/ardia-app/src/coordinator/window_host.rs": ["command_window", "focus_browser_window"],
-    "crates/ardia-app/src/download_watch.rs": ["downloads_panel_opens_for", "unreached_new_download"],
+    "crates/ardia-app/src/download_watch.rs": ["panel_window", "unreached_new_download"],
     "crates/ardia-app/src/events_pump.rs": ["ask_close_with_downloads", "notify", "open_window_for", "resync"],
     "crates/ardia-app/src/events_pump/activation.rs": ["focused_already"],
     "crates/ardia-app/src/extension_windows.rs": ["extension_focused_window"],
@@ -39,7 +39,6 @@
     "crates/ardia-app/src/hidden_windows/reservation.rs": ["reserve_hidden"],
     "crates/ardia-app/src/icon_loader.rs": ["refresh_favicon_windows"],
     "crates/ardia-app/src/idle_profiles.rs": ["container_data", "shown_engine_profiles", "unload_idle_profile"],
-    "crates/ardia-app/src/import_run/platform/macos.rs": ["read_safari"],
     "crates/ardia-app/src/import_run/read/mod.rs": ["dia_profile_tabs"],
     "crates/ardia-app/src/import_run/spaces.rs": ["import_space"],
     "crates/ardia-app/src/last_window.rs": ["closed_window_waits", "opens_a_fresh_window", "restore_properties"],
@@ -111,7 +110,7 @@
     "crates/ardia-app/src/webkit/notifications.rs": ["webkit_notification_tab", "worker_window_for"]
   },
   "startsOnceShown": {
-    "crates/ardia-app/src/auto_clean_up.rs": ["clean_up_window", "sweep"]
+    "crates/ardia-app/src/auto_clean_up.rs": ["sweep"]
   },
   "givenShownState": {
     "crates/ardia-app/src/control_ops/menus/macos.rs": ["menu_bar_rows"],

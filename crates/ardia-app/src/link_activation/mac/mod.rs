@@ -274,11 +274,27 @@ fn little_link_expected(order: &Order) -> bool {
     within(order.little_link_at, ARRIVAL_PAIRING_SECONDS)
 }
 
+pub(crate) fn little_ardia_expected() -> bool {
+    with(|order| within(order.shortcut_at, ARRIVAL_PAIRING_SECONDS) || little_link_expected(order))
+}
+
+pub(crate) fn activation_may_bring_a_link() -> bool {
+    little_links_possible()
+        && activated_without_windows()
+        && !stage_manager::on()
+        && !left_to_window_manager_now(&on_screen_windows())
+}
+
+pub(crate) fn little_ardia_just_opened() -> Option<Retained<AnyObject>> {
+    with(|order| order.opened.as_ref().and_then(Weak::load)).filter(|window| {
+        let visible: bool = unsafe { msg_send![&**window, isVisible] };
+        visible
+    })
+}
+
 fn will_become_active() {
     release(false, true);
-    let expected = with(|order| {
-        within(order.shortcut_at, ARRIVAL_PAIRING_SECONDS) || little_link_expected(order)
-    });
+    let expected = little_ardia_expected();
     let on_screen = listed_for_activation(expected, little_links_possible, on_screen_windows);
     let placements = on_screen.as_deref().map(placements).unwrap_or_default();
     let may_carry = with(|order| {
@@ -316,6 +332,7 @@ fn did_become_active() {
     let hold_pending = with(|order| order.hold_pending);
     if summoned {
         show_hidden();
+        give_opened_the_key();
     } else if expected {
         with(|order| order.little_link_at = None);
         keep_early(Kept::AtActivation);
@@ -326,6 +343,17 @@ fn did_become_active() {
     }
     with(|order| order.hold_pending = false);
     keep_others_where_they_were();
+}
+
+fn give_opened_the_key() {
+    let Some(window) = with(|order| order.opened.as_ref().and_then(Weak::load)) else {
+        return;
+    };
+    let visible: bool = unsafe { msg_send![&*window, isVisible] };
+    let key: bool = unsafe { msg_send![&*window, isKeyWindow] };
+    if visible && !key {
+        let _: () = unsafe { msg_send![&*window, makeKeyWindow] };
+    }
 }
 
 fn did_resign_active() {

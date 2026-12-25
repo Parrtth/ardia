@@ -276,6 +276,39 @@ export const SCENARIOS = Object.freeze({
       { label: "revealed", atSec: 1.9 },
     ],
   },
+  "tab-hover-card-glass": {
+    name: "tab-hover-card-glass",
+    description: "Hover a sidebar tab over a white page with Liquid Glass on and a gray light-mode theme whose adaptive sidebar text is light, holding the hover card open",
+    route: "https://example.com/",
+    fps: DEFAULT_FPS,
+    window: "main",
+    seed: {
+      sidebarOpen: true,
+      settings: { tabLayout: "sidebar", interfaceStyle: "glass", adaptTextToColor: true, spacesFollowAppearance: false },
+      profileTheme: {
+        mode: "light",
+        stops: [
+          { color: { r: 0.38, g: 0.4, b: 0.42 }, x: 0.2, y: 0.2 },
+          { color: { r: 0.38, g: 0.4, b: 0.42 }, x: 0.8, y: 0.8 },
+        ],
+        intensity: 1,
+        translucency: 0,
+      },
+      env: {},
+    },
+    actions: [
+      { type: "rpc", method: "input", params: { actions: [{ type: "move", x: 700, y: 400 }] }, label: "rest-pointer" },
+      { type: "wait", ms: 1500, label: "settle-page" },
+      { type: "rpc", method: "input", params: { actions: [{ type: "move", x: 90, y: 78 }, { type: "move", x: 100, y: 78 }] }, label: "hover-tab" },
+      { type: "wait", ms: 2500, label: "hold-card", capture: "card" },
+      { type: "rpc", method: "input", params: { actions: [{ type: "move", x: 700, y: 400 }] }, label: "leave-tab" },
+      { type: "wait", ms: 900, label: "settle-final" },
+    ],
+    keyframes: [
+      { label: "before-hover", atSec: 1.2 },
+      { label: "card", atSec: 3.4 },
+    ],
+  },
   "sidebar-outer-edge": {
     name: "sidebar-outer-edge",
     description: "Reveal the hidden sidebar, let the pointer leave past its outer window edge, come back, then leave and enter the page (both builds need the input method's leave action, so a before build predating it must be this branch with the sidebar change reverted)",
@@ -789,6 +822,31 @@ export const SCENARIOS = Object.freeze({
       { label: "loaded", atSec: 11.0 },
     ],
   },
+  "page-loading-bursts": {
+    name: "page-loading-bursts",
+    description: "Open a page whose stylesheets all start at once and then arrive in uneven bursts with quiet gaps between them (Chromium leaves images out of its load progress), so the address-field load fill gets progress reports the way a busy site sends them",
+    route: "ardia://newtab",
+    fixture: "bursty-page",
+    fps: DEFAULT_FPS,
+    window: "main",
+    seed: {
+      sidebarOpen: true,
+      settings: { tabLayout: "sidebar", addressBar: "toolbar" },
+      env: {},
+    },
+    actions: [
+      { type: "wait", ms: 1500, label: "settle-start" },
+      { type: "rpc", method: "new_tab", params: { url: "$fixture.url", background: false }, label: "open-bursty-page" },
+      { type: "wait", ms: 1200, label: "first-bursts", capture: "early" },
+      { type: "wait", ms: 2300, label: "later-bursts", capture: "late" },
+      { type: "wait", ms: 2500, label: "settle-loaded", capture: "loaded" },
+    ],
+    keyframes: [
+      { label: "early", atSec: 2.4 },
+      { label: "late", atSec: 4.4 },
+      { label: "loaded", atSec: 6.8 },
+    ],
+  },
   "tab-clone": {
     name: "tab-clone",
     description: "An agent forks the person's scrolled tab and clicks in its copy: tabs.clone keeps the person's tab active and untouched while the copy carries the same session storage and scroll; before, tabs.duplicate took over the person's view",
@@ -960,15 +1018,41 @@ export const SCENARIOS = Object.freeze({
 
 export const SLOW_PAGE = Object.freeze({ headerDelayMs: 1500, chunks: 30, chunkMs: 200 });
 
-export function serveSlowPage({ headerDelayMs, chunks, chunkMs } = SLOW_PAGE) {
+function delays(schedule) {
   const timers = new Set();
   const later = (ms, run) => {
-    const timer = setTimeout(() => {
+    const timer = schedule(() => {
       timers.delete(timer);
       run();
     }, ms);
     timers.add(timer);
   };
+  const cancel = () => {
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+  };
+  return { later, cancel };
+}
+
+function listenLocally(server, cancel) {
+  return new Promise((done, fail) => {
+    server.once("error", fail);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      done({
+        url: `http://127.0.0.1:${port}/`,
+        close: () => {
+          cancel();
+          server.closeAllConnections();
+          server.close();
+        },
+      });
+    });
+  });
+}
+
+export function serveSlowPage({ headerDelayMs, chunks, chunkMs, schedule = setTimeout } = SLOW_PAGE) {
+  const { later, cancel } = delays(schedule);
   const server = createServer((_request, response) => {
     later(headerDelayMs, () => {
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
@@ -981,24 +1065,45 @@ export function serveSlowPage({ headerDelayMs, chunks, chunkMs } = SLOW_PAGE) {
       stream(chunks);
     });
   });
-  return new Promise((done, fail) => {
-    server.once("error", fail);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      done({
-        url: `http://127.0.0.1:${port}/`,
-        close: () => {
-          for (const timer of timers) clearTimeout(timer);
-          timers.clear();
-          server.closeAllConnections();
-          server.close();
-        },
-      });
-    });
-  });
+  return listenLocally(server, cancel);
 }
 
-const FIXTURES = Object.freeze({ "slow-page": serveSlowPage });
+export const BURSTY_PAGE = Object.freeze([300, 360, 440, 520, 640, 700, 1500, 1580, 1640, 1760, 2500, 2560, 2640, 2700, 2820, 3400, 3460, 3540]);
+
+const BURSTY_SHEETS = 6;
+
+export function serveBurstyPage({ arrivals = BURSTY_PAGE, now = Date.now, schedule = setTimeout } = {}) {
+  const { later, cancel } = delays(schedule);
+  const piece = 40_000;
+  const [head, tail] = ["/*", "*/"];
+  const shares = Array.from({ length: BURSTY_SHEETS }, (_, sheet) => arrivals.filter((_, n) => n % BURSTY_SHEETS === sheet));
+  let opened = now();
+  const server = createServer((request, response) => {
+    const sheet = request.url.match(/^\/sheet-(\d+)\.css$/);
+    const share = sheet && shares[Number(sheet[1])];
+    if (request.url === "/") {
+      opened = now();
+      const sheets = shares.map((_, n) => `<link rel="stylesheet" href="/sheet-${n}.css">`).join("");
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      return response.end(`<!doctype html><title>Bursty page</title>${sheets}<body style="font:16px system-ui;margin:32px"><h1>Bursty page</h1></body>`);
+    }
+    if (!share) return response.writeHead(404).end();
+    response.writeHead(200, {
+      "Content-Type": "text/css",
+      "Content-Length": head.length + share.length * piece + tail.length,
+      "Cache-Control": "no-store",
+    });
+    response.write(head);
+    if (!share.length) return response.end(tail);
+    share.forEach((arrival, n) => later(Math.max(0, opened + arrival - now()), () => {
+      response.write("x".repeat(piece));
+      if (n === share.length - 1) response.end(tail);
+    }));
+  });
+  return listenLocally(server, cancel);
+}
+
+const FIXTURES = Object.freeze({ "slow-page": serveSlowPage, "bursty-page": serveBurstyPage });
 
 export class UsageError extends Error {
   constructor(message) {
@@ -1200,10 +1305,6 @@ export function pickScratchSpec({ scratchRoot, home = homedir(), runId }) {
     }
   }
   throw new Error(`cannot allocate a private scratch directory <= ${MAX_DATA_DIR_BYTES} bytes under ${realHome}`);
-}
-
-export function pickScratchBase({ scratchRoot, home = homedir(), runId }) {
-  return pickScratchSpec({ scratchRoot, home, runId }).runScratch;
 }
 
 export function assertOutputsOutsideDir(outputPaths, containerDir, label = "scratch run directory") {

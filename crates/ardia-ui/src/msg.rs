@@ -154,6 +154,7 @@ pub enum Msg {
     },
     MiddleCancelTab(TabId),
     ClearUnpinned,
+    CleanUpTabs,
     UndoClear,
     DismissToast(u64),
     RestoreMenuFocus,
@@ -204,6 +205,8 @@ pub enum Msg {
     EdgeLeftOuterEdge,
     PaneHover(Option<TabId>),
     PeekHover(bool),
+    PeekPressAway([f32; 2]),
+    PeekPressAwayEnded([f32; 2]),
     SidebarWidth(f32),
     SidebarResized,
     SplitDrag {

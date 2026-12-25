@@ -317,6 +317,8 @@ fn host_input(steps: &[NativeViewInputStep], container: [i32; 4], scale: f32) ->
         .collect()
 }
 
+const KEYS_FOLLOW_POINTER: xproto::Window = 1;
+
 const PAGE_CLICK_BUTTONS: [xproto::ButtonIndex; 2] =
     [xproto::ButtonIndex::M1, xproto::ButtonIndex::M2];
 
@@ -1322,7 +1324,7 @@ impl X11NativeViews {
         let Ok(Ok(focus)) = self.xcb.get_input_focus().map(|cookie| cookie.reply()) else {
             return;
         };
-        if focus.focus == self.window
+        if [self.window, KEYS_FOLLOW_POINTER].contains(&focus.focus)
             || self.is_key_window(focus.focus)
             || (focus.focus != press.child && self.id_for_view(focus.focus).is_some())
         {
@@ -1440,6 +1442,10 @@ impl X11NativeViews {
     }
 
     pub(crate) fn move_keys_off_window(&self, time: xproto::Timestamp) {
+        self.move_keys_from(&[self.window], time);
+    }
+
+    fn move_keys_from(&self, holders: &[xproto::Window], time: xproto::Timestamp) {
         let leaves_keys = self.leaves_keys_to_pointer.get() && self.focused.get().is_none();
         if leaves_keys || !self.has_views() {
             return;
@@ -1447,7 +1453,7 @@ impl X11NativeViews {
         let Ok(Ok(focus)) = self.xcb.get_input_focus().map(|cookie| cookie.reply()) else {
             return;
         };
-        if focus.focus != self.window {
+        if !holders.contains(&focus.focus) {
             return;
         }
         match self.focused.get().filter(|id| self.shows(*id)) {
@@ -1480,7 +1486,7 @@ impl X11NativeViews {
 
     pub(crate) fn keys_are_elsewhere(&self) -> bool {
         let held = self.input_focus_ancestors();
-        let nobody = [x11rb::NONE, u32::from(xproto::InputFocus::POINTER_ROOT)];
+        let nobody = [x11rb::NONE, KEYS_FOLLOW_POINTER];
         held.first().is_some_and(|focus| !nobody.contains(focus)) && !held.contains(&self.window)
     }
 
@@ -1508,7 +1514,7 @@ impl X11NativeViews {
                 } else if self.input_focus_is_in_a_view() {
                     self.focus_key_window(x11rb::CURRENT_TIME);
                 } else {
-                    self.move_keys_off_window(x11rb::CURRENT_TIME);
+                    self.move_keys_from(&[self.window, KEYS_FOLLOW_POINTER], x11rb::CURRENT_TIME);
                 }
             }
         }

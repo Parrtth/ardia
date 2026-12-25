@@ -200,7 +200,7 @@ impl AppCoordinator {
             tab: None,
             profile: None,
         };
-        self.decide_opening_then(ask, move |me, verdict| {
+        self.decide_outside_opening_then(ask, move |me, verdict| {
             let rewritten = matches!(&verdict, Some(crate::control_decide::Opening::Url(target)) if target != &url);
             let url = match verdict {
                 Some(crate::control_decide::Opening::Cancel) => return me.settle_link(batch, None),
@@ -223,7 +223,7 @@ impl AppCoordinator {
                         ardia_telemetry::counts::count("incoming_links_settings");
                         me.effect(ShellEffect::OpenSettings {
                             destination,
-                            activate: origin.activation != LinkActivation::Background,
+                            activate: origin.activation.takes_focus(),
                         });
                     })),
                 );

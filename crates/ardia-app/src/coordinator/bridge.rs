@@ -229,6 +229,17 @@ pub(crate) struct EscapeFacts {
 }
 
 impl Bridge {
+    pub(crate) fn frames_page(&self, window: &WindowId, page: EngineTabId) -> bool {
+        let listed = self.tabs.by_right(&page);
+        let mut frames = self.page_slots.get(window).into_iter().flatten();
+        frames.any(|(tab, _)| Some(tab) == listed)
+    }
+
+    pub(crate) fn asks_in(&self, frames: &[(TabId, Rect)]) -> bool {
+        let asking = self.asking_tab.as_ref();
+        frames.iter().any(|(tab, _)| Some(tab) == asking)
+    }
+
     pub(crate) fn mark_chrome_recoverable(&mut self, window: WindowId, recoverable: bool) {
         if recoverable {
             self.chrome_recoverable.insert(window.clone());
@@ -286,6 +297,8 @@ pub struct Bridge {
     pub(crate) link_waits: HashSet<EngineTabId>,
     pub(crate) little_downloads:
         HashMap<EngineTabId, crate::counted::Counted<crate::little_downloads::LittleDownload>>,
+    pub(crate) little_page_downloads:
+        HashMap<EngineTabId, crate::little_downloads::LittlePageDownloads>,
     pub(crate) adopting_offers: HashSet<EngineTabId>,
     pub(crate) new_tab_offers: HashSet<EngineTabId>,
     pub(crate) link_keys_applied: Option<(&'static str, &'static str)>,
@@ -307,6 +320,7 @@ pub struct Bridge {
         HashMap<WindowId, HashMap<EngineTabId, crate::reconcile::SlotPlacement>>,
     pub(crate) page_slot_retries: HashMap<WindowId, std::time::Instant>,
     pub(crate) busy_adoption_retry: bool,
+    pub(crate) asking_tab: Option<TabId>,
     pub offscreen: crate::control_ops::offscreen::Offscreen,
     pub(crate) relaunch: Option<crate::relaunch::RelaunchTarget>,
     pub(crate) gpu_access: crate::gpu_access::GpuAccess,
@@ -338,6 +352,7 @@ pub struct Bridge {
     pub downloads_watched: HashSet<String>,
     pub(crate) downloads_relist_pending: HashMap<String, crate::counted::Counted<()>>,
     pub(crate) downloads_shown: HashSet<(String, bool)>,
+    pub(crate) downloads_panel_batches: HashMap<(WindowId, ProfileId), f64>,
     pub bookmark_sync: crate::bookmark_engine::BookmarkSync,
     pub sync_engine: Option<Arc<crate::sync_engine::SyncEngine>>,
     pub sync_init: crate::sync_engine::ui_bridge::SyncInit,
@@ -369,6 +384,7 @@ pub struct Bridge {
     pub(crate) gpui_geometry: crate::platform::host_window::GeometryCache,
     pub(crate) app_windows: HashMap<WindowId, ardia_platform::HostWindowHandle>,
     pub gpui_requested: HashSet<WindowId>,
+    pub(crate) placed_windows: HashSet<WindowId>,
     pub cast_routes: Vec<CastRoute>,
     pub extension_lists: HashMap<ProfileId, Vec<(ExtensionItem, bool)>>,
     pub extension_lists_revision: u64,
@@ -382,8 +398,11 @@ pub struct Bridge {
     pub toolbar_snapshots: HashMap<WindowId, (Option<TabId>, ExtensionList)>,
     pub snapshots_pending: HashSet<WindowId>,
     pub popups: HashMap<WindowId, crate::extensions::PopupEntry>,
+    pub(crate) popup_heights: HashMap<WindowId, crate::extensions::popup_height::PopupHeight>,
     pub popup_tabs: HashMap<EngineTabId, WindowId>,
     pub engine_made_unshown: HashSet<WindowId>,
+    pub strip_tabs: HashMap<EngineTabId, EngineWindowId>,
+    pub app_links_unshown: HashMap<EngineWindowId, (EngineTabId, std::time::Instant)>,
     pub engine_made: HashSet<WindowId>,
     pub engine_popups: HashSet<WindowId>,
     pub opening_extension_popups: HashSet<WindowId>,
@@ -416,6 +435,7 @@ pub struct Bridge {
     pub menu_signature: Option<u64>,
     pub pin_handoffs: crate::pin_handoff::Handoffs,
     pub(crate) pin_links: HashMap<u64, (crate::links::LinkTab, Vec<crate::links::Batch>)>,
+    pub(crate) pin_splits: HashMap<u64, ardia_state::splits::SplitSide>,
     pub pin_moves: Vec<futures::channel::oneshot::Sender<()>>,
     pub tab_pictures: crate::tab_pictures::TabPictures,
     pub capture: crate::capture::Captures,

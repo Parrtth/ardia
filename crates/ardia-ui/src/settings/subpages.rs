@@ -2134,8 +2134,7 @@ fn save_sheet(
             if number_field && digits.len() < 12 {
                 return;
             }
-            let name_index = if number_field { 1 } else { 0 };
-            let name = field_text(view, name_index, cx);
+            let name = field_text(view, usize::from(number_field), cx);
             let holds_a_card_number = name.chars().filter(char::is_ascii_digit).count() >= 12;
             if let Some(Sheet::Card { error, .. }) = view.sub.sheet.as_mut() {
                 *error = holds_a_card_number
@@ -2147,11 +2146,6 @@ fn save_sheet(
             }
             let card = data::card_input(saved.as_ref().map(|s| s.id.as_str()), &name, month, year);
             let number = number_field.then_some(Secret(digits));
-            let problem = if number_field {
-                "That isn't a valid card number."
-            } else {
-                "Couldn't save this card. Try again."
-            };
             call_from_editor(
                 view,
                 SettingsCall::SaveCard {
@@ -2161,6 +2155,12 @@ fn save_sheet(
                 },
                 cx,
                 move |view, result, cx| {
+                    let problem = match &result {
+                        Err(refusal) if refusal == "invalid number" => {
+                            "That isn't a valid card number."
+                        }
+                        _ => NOT_CONFIRMED,
+                    };
                     let saved = result
                         .ok()
                         .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
@@ -2647,13 +2647,17 @@ pub fn run(
             }
         }
         "pwCancelEdit" => {
-            if matches!(view.sub.sheet, Some(Sheet::Password { busy: true, .. })) {
-                return close_sheet(view, window, cx);
-            }
-            if let Some(Sheet::Password { editing, error, .. }) = view.sub.sheet.as_mut() {
-                *editing = false;
-                *error = None;
-            }
+            let Some(Sheet::Password {
+                editing,
+                error,
+                busy: false,
+                ..
+            }) = view.sub.sheet.as_mut()
+            else {
+                return;
+            };
+            *editing = false;
+            *error = None;
             view.sub.fields.clear();
             cx.notify();
         }

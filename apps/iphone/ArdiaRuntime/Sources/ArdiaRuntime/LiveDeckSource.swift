@@ -1,6 +1,7 @@
 import ArdiaCoreKit
 import ArdiaDeck
 import ArdiaDesign
+import ArdiaSettings
 import ArdiaShell
 import Foundation
 import Observation
@@ -16,7 +17,9 @@ public final class LiveDeckSource: DeckSource {
   @ObservationIgnored private var cached: Cache?
   @ObservationIgnored private var hosts: [String: String] = [:]
   @ObservationIgnored private(set) var fullReads = 0
-  public private(set) var currentSpaceId: String?
+  public private(set) var currentSpaceId: String? {
+    didSet { runtime.setNewTabSpace(currentSpaceId) }
+  }
   public var syncOn = false
   public var devices: [String] = []
   public var spaceLooks: [String: SpaceLook] = [:]
@@ -28,6 +31,13 @@ public final class LiveDeckSource: DeckSource {
     self.model = model
     self.tabsInUse = tabsInUse
     self.wallClockMs = wallClockMs
+    model.followSpace = { [weak self] id, atLaunch in
+      guard let self, !atLaunch || currentSpaceId == nil else { return }
+      let previous = currentSpaceId
+      followSpace(of: id)
+      if currentSpaceId != previous { self.model?.refreshSpaceScope() }
+    }
+    followSpace(of: model.tabs.selectedId)
   }
 
   nonisolated static func look(for color: String?) -> SpaceLook {
@@ -236,6 +246,7 @@ public final class LiveDeckSource: DeckSource {
       return finish(run(.move(id: id, before: before)))
     case .selectSpace(let id):
       guard id != currentSpaceId, snapshot.spaces.contains(where: { $0.id == id }) else { return false }
+      model.personActed()
       currentSpaceId = id
       if let look = snapshot.currentSpace?.look { model.syncedLook = look }
       return true
@@ -272,7 +283,7 @@ public final class LiveDeckSource: DeckSource {
     let runtime = runtime
     let url = tab.url
     let title = tab.title
-    let space = currentSpaceId
+    let space = snapshot.spaces.contains { $0.id == currentSpaceId } ? currentSpaceId : nil
     Task { [weak model] in
       let added: Bool
       if let client = await runtime.openedClient() {
@@ -291,12 +302,12 @@ public final class LiveDeckSource: DeckSource {
   }
 
   private func followSpace(of id: String?) {
-    let current = snapshot
-    guard let id, let tab = current.tabs.first(where: { $0.id == id }), !tab.isPrivate,
-      let space = current.spaces.first(where: { $0.id == tab.spaceId }), space.id != current.currentSpaceId
-    else { return }
-    currentSpaceId = space.id
-    model?.syncedLook = space.look
+    guard let id, let tab = runtime.tabsSnapshot().tabs.first(where: { $0.id == id }), !tab.isPrivate else { return }
+    let deck = snapshot
+    let space = deck.spaces.isEmpty ? tab.spaceId : deck.tabs.first { $0.id == id }?.spaceId
+    guard space != currentSpaceId else { return }
+    currentSpaceId = space
+    if let look = snapshot.currentSpace?.look { model?.syncedLook = look }
   }
 
   private func run(_ action: TabAction) -> Bool {
@@ -318,9 +329,16 @@ public final class LiveDeckSource: DeckSource {
     return closed.filter { !$0.isPrivate }.map { Self.tab($0, host: hosts[$0.url] ?? Self.host(of: $0.url)) }
   }
 
-  public func restoreClosed(id: String) -> Bool {
-    guard (try? runtime.client?.tabs.fetchArchivedWaiting(id: id)) != nil else { return false }
-    return finish(run(.restoreArchived(id: id, selecting: true)))
+  public func fetchClosed(id: String) async -> String? {
+    for stored in [id, id.uppercased()] {
+      if (try? await runtime.client?.tabs.fetchArchived(id: stored)) == true { return stored }
+    }
+    return nil
+  }
+
+  public func restoreClosed(id: String, selecting: Bool) -> Bool {
+    let change = try? runtime.applyMobile(.restoreArchived(id: id, selecting: selecting), nowMs: wallClockMs())
+    return finish(change?.reopenedIds.contains(id) == true)
   }
 
   @discardableResult
@@ -346,5 +364,24 @@ public final class LiveDeckSource: DeckSource {
     guard let change = try? runtime.changeTabs({ try $0.tabs.closeDuplicateTabs(inUse: inUse, nowMs: now) }) else { return [] }
     _ = finish(true)
     return change.endedPageIds
+  }
+
+  public func archiveInactiveTabs() -> Bool {
+    guard case .text(let raw) = runtime.client?.settings.get(key: .autoArchiveInterval), let interval = Self.archiveInterval(raw),
+      let change = try? runtime.applyMobile(.runAutoArchive(interval: interval, inUse: Array(tabsInUse())), nowMs: wallClockMs())
+    else { return false }
+    return finish(!change.endedPageIds.isEmpty)
+  }
+
+  nonisolated static func archiveInterval(_ raw: String) -> AutoArchiveInterval? {
+    switch TabArchiveInterval(rawValue: raw) {
+    case .oneHour: .oneHour
+    case .fourHours: .fourHours
+    case .twelveHours: .twelveHours
+    case .day: .day
+    case .threeDays: .threeDays
+    case .week: .week
+    case .never, nil: nil
+    }
   }
 }

@@ -1,7 +1,10 @@
+use ardia_engine::NativeViewHandle;
 use ardia_state::TabId;
-use gpui::{Context, Focusable as _, Window};
+use ardia_state::tabs::Tab;
+use gpui::{App, Context, Focusable as _, Window};
 
 use super::{BrowserWindowView, FocusRestore};
+use crate::window::native_views::NativeViews;
 
 #[derive(Default)]
 pub(super) struct OwedPageFocus(Option<TabId>);
@@ -15,17 +18,34 @@ impl BrowserWindowView {
                 .is_some_and(|browser| browser.chrome.popover.is_some())
     }
 
-    pub(super) fn owe_page_focus(&mut self, tab: &TabId) -> bool {
-        let owes = !self.removed && !self.menu_blocks_commit_focus() && self.overlay_covers_page();
+    pub(super) fn may_attach(&self, view: NativeViewHandle, tab: &Tab, cx: &App) -> bool {
+        NativeViews::owner_of(view, cx) == Some(self.gpui_window) || !self.has_moved_away(tab)
+    }
+
+    fn has_moved_away(&self, tab: &Tab) -> bool {
+        let newest = self.host.store().snapshot();
+        let listed = newest.tab(tab.id.as_str());
+        listed.is_some_and(|now| now.window_id != tab.window_id)
+    }
+
+    pub(super) fn picture_left_without_focus(&self, window: &Window, cx: &App) -> bool {
+        let shown = self.page_focus_target();
+        let is_picture = shown.is_some_and(|tab| crate::window::frozen_page::is_frozen(&tab));
+        is_picture && window.focused(cx).is_none()
+    }
+
+    pub(super) fn owe_page_focus(&mut self, tab: &TabId, cx: &App) -> bool {
+        let owes =
+            !self.removed && !self.menu_blocks_commit_focus(cx) && self.overlay_covers_page();
         if owes {
             self.owed_page_focus.0 = Some(tab.clone());
         }
         owes
     }
 
-    pub(super) fn owe_dropped_page_focus(&mut self, tab: &TabId) {
-        if !self.owe_page_focus(tab)
-            && self.menu_or_prompt_holds_keys()
+    pub(super) fn owe_dropped_page_focus(&mut self, tab: &TabId, cx: &App) {
+        if !self.owe_page_focus(tab, cx)
+            && self.menu_or_prompt_holds_keys(cx)
             && !self.commit_refocus_after_menu.contains(tab)
         {
             self.commit_refocus_after_menu.push(tab.clone());
@@ -35,7 +55,7 @@ impl BrowserWindowView {
     pub(super) fn settle_owed_page_focus(&self, window: &Window, cx: &mut Context<Self>) {
         if self.owed_page_focus.0.is_none()
             || self.overlay_covers_page()
-            || self.menu_or_prompt_holds_keys()
+            || self.menu_or_prompt_holds_keys(cx)
             || !window.is_window_active()
         {
             return;
@@ -48,8 +68,26 @@ impl BrowserWindowView {
             if shown && view.page_keeps_keys_after_commit(&tab, window, cx) {
                 view.focus_engine_page(tab, FocusRestore::None, window, cx);
             } else if shown {
-                view.owe_page_focus(&tab);
+                view.owe_page_focus(&tab, cx);
             }
+        });
+    }
+
+    pub(super) fn take_back_lost_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.focused_element_left_the_frame() || self.natives.holds_focus(window, cx) {
+            return;
+        }
+        cx.defer_in(window, |view, window, cx| {
+            let focus_came_back = window
+                .focused(cx)
+                .is_some_and(|focused| focused == view.focus || focused.is_rendered(window));
+            if view.removed || focus_came_back {
+                return;
+            }
+            ardia_telemetry::counts::count("window_took_back_lost_focus");
+            window.focus(&view.focus, cx);
+            view.focus_tab = None;
+            view.restore_page_focus(window, cx);
         });
     }
 

@@ -37,6 +37,7 @@ mod exit_clear;
 mod features;
 mod flight;
 mod groups;
+mod icon_face;
 mod library;
 mod listed_icons;
 mod logging;
@@ -89,7 +90,8 @@ pub use crate::features::{
 };
 pub use crate::flight::FlightSample;
 pub use crate::groups::TabGroups;
-pub use crate::library::{BookmarkAdded, SettingEntry, Settings, Space};
+pub use crate::icon_face::{IconFace, icon_face};
+pub use crate::library::{BookmarkAdded, GonePages, SettingEntry, Settings, Space};
 pub use crate::logging::{CoreLogger, LogLevel, clear_logger, set_logger};
 pub use crate::omnibox::{
     CustomEngine, EngineInfo, InputKind, Omnibox, RemoteSite, RemoteSuggestions, SearchConfig,
@@ -136,6 +138,12 @@ pub fn validate_external_url(text: String, source: UrlSource) -> CoreResult<Vali
 #[must_use]
 pub fn display_url(url: String) -> DisplayUrl {
     safety::display_url(&url)
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn shared_app_icon(url: String) -> Option<String> {
+    ardia_browsing_core::shared_hosts::app_icon(&url).map(str::to_owned)
 }
 
 #[uniffi::export]

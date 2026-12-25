@@ -316,6 +316,15 @@ impl Scene {
         self.glass_surface_paints
     }
 
+    pub fn holds_groups(&self) -> bool {
+        !self.groups.is_empty()
+            || self.layers.frames.iter().any(|frame| {
+                frame.content.operations().any(|operation| {
+                    matches!(operation, PaintOperation::Primitive(Primitive::Group(_)))
+                })
+            })
+    }
+
     pub fn is_painting_group(&self) -> bool {
         !self.open_groups.is_empty()
     }
