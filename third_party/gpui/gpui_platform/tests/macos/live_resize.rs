@@ -587,6 +587,7 @@ fn a_drag_that_starts_under_a_display_link_shows_its_first_step() {
             );
             dragged.set_live(false);
         }
+        gpui_macos::wait_for_last_frame(&*window).expect("the last frame renders");
     }
     set_host_visible(&host, false);
     let _: () = unsafe { msg_send![&*host, close] };
