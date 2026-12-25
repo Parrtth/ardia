@@ -510,6 +510,47 @@ fn a_window_that_restarts_on_a_stalled_gpu_draws_its_next_step() {
     let _: () = unsafe { msg_send![&*host, close] };
 }
 
+fn a_late_step_brings_a_renewed_layer_into_view() {
+    let platform = MacPlatform::new_attached();
+    let host = display_link_host();
+    let (window, _) = open_hosted(&platform, 179, &host, None);
+    set_host_visible(&host, true);
+    let ns_window = Retained::as_ptr(&host).cast_mut();
+    let mut dragged = Dragged::new(window.into(), ns_window, Chrome::Titled);
+    let state = dragged.window.debug_state();
+    if state["frame_source"]["kind"] == "CAMetalDisplayLink"
+        && state["present_mode"]["direct_present"] == true
+    {
+        for _ in 0..3 {
+            assert!(dragged.window.recover_frame_source());
+        }
+        let stall = gpui_macos::stall_gpu_queue(&*dragged.window).expect("a stalled GPU queue");
+        dragged.set_live(true);
+        assert_eq!(dragged.step(5., 3.).frames, 1);
+        let late = Some(dragged.view_pixels());
+        assert_eq!(dragged.step(5., 3.).frames, 0);
+        assert_eq!(
+            metal_layer(&*dragged.window),
+            dragged.layer,
+            "the old picture stays until the new layer has one"
+        );
+        dragged.draws.set(false);
+        stall.release();
+        assert!(
+            run_main_queue_until(|| metal_layer(&*dragged.window) != dragged.layer),
+            "the late step went into a layer nobody sees: {}",
+            dragged.window.debug_state()
+        );
+        dragged.layer = metal_layer(&*dragged.window);
+        assert_eq!(surface_pixels(dragged.layer), late);
+        dragged.draws.set(true);
+        dragged.set_live(false);
+        assert!(run_main_queue_until(|| dragged.shows_its_size()));
+    }
+    set_host_visible(&host, false);
+    let _: () = unsafe { msg_send![&*host, close] };
+}
+
 fn the_end_of_a_drag_draws_a_step_that_never_was() {
     let dragged = Dragged::open(172, Chrome::Titled);
     dragged.set_live(true);
@@ -600,6 +641,7 @@ pub(super) fn run() {
     a_stalled_gpu_holds_one_step_and_the_next_shows_it_late();
     a_drag_that_ends_on_a_stalled_gpu_shows_the_last_size_once_it_runs();
     a_window_that_restarts_on_a_stalled_gpu_draws_its_next_step();
+    a_late_step_brings_a_renewed_layer_into_view();
     the_end_of_a_drag_draws_a_step_that_never_was();
     a_drag_that_starts_under_a_display_link_shows_its_first_step();
     a_hidden_window_resizes_without_a_surface();

@@ -304,10 +304,14 @@ extern "C" fn present_before_waiting(
     }
 }
 
-pub(super) fn present_late_step(state: &mut MacWindowState) {
-    if let Some(step) = state.deferred_presents.take_late_step() {
-        super::liquid_glass::with_disabled_actions(|| step.present());
-    }
+pub(super) fn present_late_step(window_state: &Rc<Mutex<MacWindowState>>) -> bool {
+    let step = window_state.lock().deferred_presents.take_late_step();
+    let Some(step) = step else {
+        return false;
+    };
+    let renewed = super::show_renewed_layer(window_state);
+    super::liquid_glass::with_disabled_actions(|| step.present());
+    renewed
 }
 
 fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
@@ -317,7 +321,16 @@ fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
     }
     let mut lock = window_state.lock();
     let Some((present, mut layout)) = lock.deferred_presents.take_ready() else {
-        present_late_step(&mut lock);
+        drop(lock);
+        let renewed = present_late_step(window_state);
+        let mut lock = window_state.lock();
+        let in_gesture = matches!(
+            &lock.frame_source,
+            FrameSource::Metal(frames) if frames.is_in_gesture_mode()
+        );
+        if renewed && !in_gesture && lock.frame_demand.pending() {
+            lock.start_display_link(window_state);
+        }
         if lock.deferred_presents.needs_replacement()
             && !lock.closed.load(std::sync::atomic::Ordering::Acquire)
             && lock.commit_request.request()
