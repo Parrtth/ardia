@@ -257,7 +257,7 @@ impl Dragged {
     }
 
     fn prove_the_page_follows(&self) {
-        for _ in 0..3 {
+        for _ in 0..5 {
             self.drag_top_left(8., 8.);
             self.land("the page proves it follows");
         }
@@ -536,7 +536,7 @@ fn a_drag_that_ends_with_its_frames_in_flight_lands_at_its_final_size() {
     assert!(draw() && settled());
     dragged.assert_landed("the window opens");
     dragged.set_live(true);
-    for _ in 0..3 {
+    for _ in 0..5 {
         dragged.drag_top_left(8., 8.);
         assert!(draw() && settled());
     }

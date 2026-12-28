@@ -2,7 +2,7 @@ use super::*;
 use objc2_core_graphics::CGColor;
 
 const SAME_LENGTH: f64 = 0.01;
-const PROVEN_OVER: f64 = 24.;
+const PROVEN_OVER: f64 = 36.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Axis {
@@ -170,7 +170,7 @@ mod tests {
 
     fn proven(page: impl Fn([f64; 2]) -> Placement) -> Lead {
         let mut lead = Lead::default();
-        for host in [[880., 680.], [893., 692.], [912., 711.]] {
+        for host in [[876., 670.], [893., 692.], [912., 711.]] {
             lead.placed(Some(&page(host)), host);
         }
         lead
@@ -195,14 +195,14 @@ mod tests {
         assert_eq!(led_size(&mut lead, &page_in(first), [950., 750.]), None);
         lead.placed(Some(&page_in(first)), first);
         assert_eq!(led_size(&mut lead, &page_in(first), [950., 750.]), None);
-        let near = [923., 723.];
+        let near = [935., 735.];
         lead.placed(Some(&page_in(near)), near);
         assert_eq!(
             led_size(&mut lead, &page_in(near), [950., 750.]),
             None,
             "a few points are no proof"
         );
-        let far = [924., 724.];
+        let far = [936., 736.];
         lead.placed(Some(&page_in(far)), far);
         for host in [[950., 750.], [700., 500.], [2000., 1400.], far] {
             let expected = page_in(host).bounds;
@@ -222,8 +222,8 @@ mod tests {
             (width * right).round() - (width * left).round()
         };
         let cuts: [(&dyn Fn(f64, f64) -> f64, &[f64]); 2] = [
-            (&last_of_two, &[0.2, 0.5, 0.8, 0.9, 0.95]),
-            (&middle_of_three, &[0.3, 0.6, 0.9]),
+            (&last_of_two, &[0.2, 0.5, 0.8, 0.9, 0.95, 1. - 220. / 7680.]),
+            (&middle_of_three, &[0.3, 0.6, 0.9, 1. - 440. / 7680.]),
         ];
         for (cut, share) in cuts
             .iter()
@@ -281,7 +281,7 @@ mod tests {
             lead.placed(Some(&beside(60.)(wide)), wide);
             let next = [wide[0] + 5., 711.];
             assert_eq!(led_size(&mut lead, &beside(60.)(wide), next), None);
-            let later = [wide[0] + 24., 711.];
+            let later = [wide[0] + 36., 711.];
             lead.placed(Some(&beside(60.)(later)), later);
             assert_eq!(
                 led_size(&mut lead, &beside(60.)(later), [1000., 711.]),
