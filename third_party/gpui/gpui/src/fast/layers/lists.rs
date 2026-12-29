@@ -1351,6 +1351,7 @@ fn carry_paint_rows(window: &mut Window, id: &GlobalElementId) {
 fn marker(id: &GlobalElementId, frame: &RowsFrame) -> Painting {
     Painting {
         rounded: false,
+        replayed: false,
         id: id.clone(),
         viewport: frame.viewport,
         painted_region: frame.painted_region,
@@ -3415,6 +3416,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         has_paths: false,
         overlay: Rc::from([]),
         view_layouts: Rc::default(),
+        max_view_depth: 0,
         a11y: None,
     });
     finish_records(window, id, &mut frame, records);

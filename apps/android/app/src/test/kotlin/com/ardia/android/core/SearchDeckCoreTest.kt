@@ -51,7 +51,8 @@ class SearchDeckCoreTest {
         val seeded = core()
         val tab = checkNotNull(seeded.tabs().apply(open("https://example.com/"), now).opened)
         seeded.tabs().commitNavigation(NavigationCommit(tab.id, 1u, "https://example.com/docs", "Example Docs", null, Transition.TYPED, canGoBack = false, canGoForward = false, committedMs = now))
-        seeded.close()
+        seeded.tabs().apply(TabAction.Close(tab.id), now)
+        seeded.shutdown()
         val core = core()
         val omnibox = core.omnibox()
         omnibox.configure(SearchConfig(engineId = "google", customEngines = emptyList(), websiteFirst = true, switchToOpenTab = true))
@@ -59,8 +60,8 @@ class SearchDeckCoreTest {
         val cold = omnibox.suggest("exam", options, null)
         val warm = checkNotNull(omnibox.suggestWarm("exam", options))
         assertEquals(cold, warm)
-        assertTrue(warm.items.any { it is Suggestion.Page })
-        core.close()
+        assertTrue(warm.items.any { it is Suggestion.Page && it.url == "https://example.com/docs" && it.visited && it.tabId == null })
+        core.shutdown()
     }
 
     @Test
@@ -111,7 +112,7 @@ class SearchDeckCoreTest {
             assertEquals(listOf(second, third, first), snapshot.visibleTabs(true) { customOrder }.map { it.id })
             assertEquals(expected, snapshot.visibleTabs(true) { error("unavailable") }.map { it.id })
         } finally {
-            core.close()
+            core.shutdown()
         }
     }
 
@@ -122,12 +123,12 @@ class SearchDeckCoreTest {
         tabs.apply(open("https://example.com/a"), now)
         tabs.apply(open("https://example.com/b"), now)
         tabs.apply(open("https://example.com/a"), now)
-        val duplicates = tabs.duplicateTabIds()
+        val duplicates = tabs.duplicateTabIds(emptyList())
         assertEquals(1, duplicates.size)
         assertEquals("Close Duplicate Tabs (1)", DeckMenuWords.closeDuplicates(duplicates.size))
-        tabs.closeDuplicateTabs(now)
+        tabs.closeDuplicateTabs(emptyList(), now)
         assertEquals(2, tabs.snapshot().open.size)
-        assertTrue(tabs.duplicateTabIds().isEmpty())
+        assertTrue(tabs.duplicateTabIds(emptyList()).isEmpty())
         val closed = tabs.recentlyClosed(25u)
         assertTrue(closed.any { it.id == duplicates.single() })
         val change = tabs.reopenClosedTab(duplicates.single(), now)

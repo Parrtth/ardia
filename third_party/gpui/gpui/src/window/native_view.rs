@@ -291,6 +291,26 @@ impl NativeView {
         Ok(attachment.map(|attachment| Self::from_attachment(id, attachment, window, cx)))
     }
 
+    pub(super) fn hosting(
+        host: Rc<dyn crate::PlatformExternalSurface>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Self> {
+        let id = NativeViewId(window.next_native_view_id);
+        let attachment = unsafe {
+            window
+                .platform_window
+                .attach_native_view(id, host.native_view())
+        }
+        .context("this platform cannot show native views")?;
+        Ok(Self::from_attachment(
+            id,
+            Box::new((attachment, host)),
+            window,
+            cx,
+        ))
+    }
+
     fn from_attachment(
         id: NativeViewId,
         attachment: Box<dyn Any>,
@@ -627,8 +647,31 @@ impl Window {
         bounds.intersect(&mask.bounds).intersect(&area)
     }
 
+    #[allow(missing_docs)]
+    pub fn set_leaves_keys_to_pointer(&mut self, handle: &FocusHandle, leaves: bool, cx: &App) {
+        let changed = cx
+            .focus_handles
+            .write()
+            .handles
+            .get_mut(handle.id)
+            .is_some_and(|focus| {
+                std::mem::replace(&mut focus.leaves_keys_to_pointer, leaves) != leaves
+            });
+        if changed && self.focus == Some(handle.id) {
+            self.sync_native_view_focus(cx);
+        }
+    }
+
     /// Tells the platform which native view, if any, the focused handle belongs to.
-    pub(super) fn sync_native_view_focus(&mut self) {
+    pub(super) fn sync_native_view_focus(&mut self, cx: &App) {
+        let leaves = self.focus.is_none_or(|focus| {
+            let handles = cx.focus_handles.read();
+            handles
+                .handles
+                .get(focus)
+                .is_none_or(|focus| focus.leaves_keys_to_pointer)
+        });
+        self.platform_window.leave_keys_to_pointer(leaves);
         self.native_views.retain(|view| view.strong_count() > 0);
         if self.native_views.is_empty() {
             return;
@@ -895,12 +938,7 @@ impl Window {
             self.flush_pending_input(cx);
         }
         if !continues_pending && !is_reserved {
-            let mut taken = false;
-            cx.native_view_key_takers.clone().retain(|taker| {
-                taken = taken || taker(&event, self, cx);
-                true
-            });
-            if taken {
+            if self.offer_key_before_native_view(&event, cx) {
                 return true;
             }
             // The key is left for the view like any other. Dispatching it here
@@ -913,6 +951,16 @@ impl Window {
         true
     }
 
+    #[allow(missing_docs)]
+    pub fn offer_key_before_native_view(&mut self, event: &KeyDownEvent, cx: &mut App) -> bool {
+        let mut taken = false;
+        cx.native_view_key_takers.clone().retain(|taker| {
+            taken = taken || taker(event, self, cx);
+            true
+        });
+        taken
+    }
+
     /// Focuses the handle of a native view that the platform gave keyboard input to.
     pub(super) fn focus_native_view(&mut self, id: NativeViewId, cx: &mut App) {
         let view = self
@@ -923,6 +971,21 @@ impl Window {
         if let Some(view) = view {
             self.focus(&view.focus_handle, cx);
         }
+    }
+
+    #[allow(missing_docs)]
+    pub fn pointer_over_page(&self) -> Option<Point<Pixels>> {
+        let hovered = match self.hovered_page? {
+            crate::HoveredPage::AtCursor => return Some(self.platform_window.mouse_position()),
+            crate::HoveredPage::View(id) => id,
+        };
+        let view = self
+            .rendered_frame
+            .scene
+            .attached_native_views()
+            .find(|native_view| native_view.id == hovered)?;
+        let shown = view.bounds.intersect(&view.content_mask.bounds);
+        Some(to_logical(shown, self.scale_factor()).center())
     }
 
     #[allow(missing_docs)]
@@ -1484,6 +1547,68 @@ mod tests {
             ]
         );
         assert!(native_view_input_steps(Vec::new(), [(HitboxId(1), main)].into_iter()).is_empty());
+    }
+
+    #[gpui::test]
+    fn only_a_marked_handle_or_no_focus_leaves_the_keys_to_the_pointer(cx: &mut TestAppContext) {
+        let window = open_window(cx);
+        let platform_window = cx.test_window(window.into());
+        let resting = cx.update(|cx| cx.focus_handle().leaves_keys_to_pointer());
+        for leaves in [true, false, true] {
+            window
+                .update(cx, |view, window, cx| {
+                    let handle = if leaves { &resting } else { &view.other_focus };
+                    window.focus(handle, cx);
+                })
+                .unwrap();
+            assert_eq!(platform_window.leaves_keys_to_pointer(), leaves);
+        }
+        window
+            .update(cx, |view, window, cx| {
+                window.focus(&view.other_focus, cx);
+                window.blur(cx);
+            })
+            .unwrap();
+        assert!(platform_window.leaves_keys_to_pointer());
+    }
+
+    #[gpui::test]
+    fn a_focused_handle_can_stop_leaving_the_keys_to_the_pointer(cx: &mut TestAppContext) {
+        let window = open_window(cx);
+        let platform_window = cx.test_window(window.into());
+        let resting = cx.update(|cx| cx.focus_handle().leaves_keys_to_pointer());
+        let set = |cx: &mut TestAppContext, leaves| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.set_leaves_keys_to_pointer(&resting, leaves, cx);
+                })
+                .unwrap();
+        };
+        let focus = |cx: &mut TestAppContext, own: bool| {
+            window
+                .update(cx, |view, window, cx| {
+                    let handle = if own { &resting } else { &view.other_focus };
+                    window.focus(handle, cx);
+                })
+                .unwrap();
+        };
+        focus(cx, true);
+        for leaves in [false, true, false] {
+            set(cx, leaves);
+            assert_eq!(
+                platform_window.leaves_keys_to_pointer(),
+                leaves,
+                "the change counts at once, without another focus"
+            );
+        }
+        focus(cx, false);
+        set(cx, true);
+        assert!(
+            !platform_window.leaves_keys_to_pointer(),
+            "a handle without the focus changes nothing yet"
+        );
+        focus(cx, true);
+        assert!(platform_window.leaves_keys_to_pointer());
     }
 
     #[gpui::test]

@@ -1147,6 +1147,7 @@ pub struct App {
     pub(crate) keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
     pub(crate) keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
     pub(crate) native_view_key_takers: SingleSubscriberSet<NativeViewKeyTaker>,
+    pub(crate) held_keys: crate::fast::held_keys::HeldKeys,
     pub(crate) keyboard_layout_observers: SingleSubscriberSet<Handler>,
     pub(crate) text_scale_factor_observers: SingleSubscriberSet<Handler>,
     missing_glyph_callback: Rc<MissingGlyphCallbackSlot>,
@@ -1390,6 +1391,7 @@ impl App {
                 keystroke_observers: SingleSubscriberSet::new(),
                 keystroke_interceptors: SingleSubscriberSet::new(),
                 native_view_key_takers: SingleSubscriberSet::new(),
+                held_keys: Default::default(),
                 keyboard_layout_observers: SingleSubscriberSet::new(),
                 text_scale_factor_observers: SingleSubscriberSet::new(),
                 missing_glyph_callback: Rc::default(),
@@ -1438,6 +1440,7 @@ impl App {
 
         init_app_menus(platform.as_ref(), &app.borrow());
         SystemWindowTabController::init(&mut app.borrow_mut());
+        app.borrow().install_late_fonts();
         #[cfg(feature = "profiler")]
         crate::profiler::journal::observe_power(&app.borrow());
 
@@ -2097,6 +2100,11 @@ impl App {
         self.platform.primary_display()
     }
 
+    #[allow(missing_docs)]
+    pub fn pointer_position(&self) -> Option<(DisplayId, Point<Pixels>)> {
+        self.platform.pointer_position()
+    }
+
     /// Returns whether `screen_capture_sources` may work.
     pub fn is_screen_capture_supported(&self) -> bool {
         self.platform.is_screen_capture_supported()
@@ -2335,8 +2343,9 @@ impl App {
     }
 
     #[allow(missing_docs)]
-    pub fn isolate_clipboard(&mut self) {
-        self.private_clipboard.get_or_insert_default();
+    pub fn isolate_clipboard(&mut self, copied: impl Fn(&ClipboardItem) + 'static) {
+        self.private_clipboard
+            .get_or_insert_with(|| private_clipboard::PrivateClipboard::new(copied));
     }
 
     /// Reads data from the platform clipboard.
@@ -2384,10 +2393,13 @@ impl App {
         self.power_mode = power_mode;
     }
 
-    /// Writes data to the platform clipboard.
-    pub fn write_to_clipboard(&self, item: ClipboardItem) {
+    #[allow(missing_docs)]
+    pub fn write_to_clipboard(&self, item: ClipboardItem) -> bool {
         match &self.private_clipboard {
-            Some(private) => private.clipboard.write(item),
+            Some(private) => {
+                private.copy(item);
+                true
+            }
             None => self.platform.write_to_clipboard(item),
         }
     }
@@ -2721,10 +2733,14 @@ impl App {
                 if matches!(self.mode, GpuiMode::Test { .. }) {
                     let dirty_windows: SmallVec<[AnyWindowHandle; 2]> = self
                         .windows
-                        .values()
+                        .values_mut()
                         .filter_map(|window| {
-                            let window = window.as_deref()?;
-                            window.invalidator.is_dirty().then_some(window.handle)
+                            let window = window.as_deref_mut()?;
+                            let loses_draws = window
+                                .platform_window
+                                .as_test()
+                                .is_some_and(|window| window.loses_draws());
+                            (window.invalidator.is_dirty() && !loses_draws).then_some(window.handle)
                         })
                         .collect();
                     if !dirty_windows.is_empty() {
@@ -3082,6 +3098,21 @@ impl App {
     /// Accessor for the text system.
     pub fn text_system(&self) -> &Arc<TextSystem> {
         &self.text_system
+    }
+
+    fn install_late_fonts(&self) {
+        let platform_text_system = self.text_system.platform_text_system.clone();
+        if let Some(installed) = platform_text_system.install_late_fonts() {
+            self.spawn(async move |cx| {
+                if installed.await && cx.app.upgrade().is_some() {
+                    cx.update(|cx| {
+                        cx.text_system.fonts_changed();
+                        cx.refresh_windows();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     /// Invokes a callback with grapheme clusters that exhausted font fallback.
@@ -3463,6 +3494,11 @@ impl App {
         }))
     }
 
+    #[expect(missing_docs)]
+    pub fn on_session_end(&self, callback: impl FnMut(crate::SessionEnd) + 'static) {
+        self.platform.on_session_end(Box::new(callback));
+    }
+
     /// Register a callback to be invoked when the application is about to restart.
     ///
     /// These callbacks are called before any `on_app_quit` callbacks.
@@ -3543,6 +3579,13 @@ impl App {
         entries: Vec<SmallVec<[PathBuf; 2]>>,
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
         self.platform.update_jump_list(menus, entries)
+    }
+
+    pub(crate) fn dispatch_menu_action(&mut self, action: &dyn Action) {
+        self.dispatch_action(action);
+        for window in self.windows() {
+            let _ = window.update(self, |_, window, cx| window.recover_stalled_frames(cx));
+        }
     }
 
     /// Dispatch an action to the currently active window or global action handler
@@ -3681,6 +3724,13 @@ impl App {
         };
         self.active_drag = Some(drag);
         true
+    }
+
+    pub(crate) fn restored_platform_drag(&self, source_window: WindowId) -> bool {
+        self.platform_owned_drag.as_ref().is_some_and(|drag| {
+            drag.source_window == source_window
+                && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
+        })
     }
 
     pub(crate) fn hand_restored_drag_to_platform(&mut self, source_window: WindowId) -> bool {
@@ -4003,6 +4053,11 @@ impl App {
                 invalidator.invalidate_view(entity_id, self);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_window_invalidator_entry(&self, entity_id: EntityId) -> bool {
+        self.window_invalidators_by_entity.contains_key(&entity_id)
     }
 
     /// Returns the name for this [`App`].
@@ -4604,10 +4659,14 @@ mod test {
         cx.update(|cx| cx.write_to_clipboard(item("shared")));
         assert_eq!(cx.read_from_clipboard(), Some(item("shared")));
 
-        cx.update(|cx| cx.isolate_clipboard());
+        let copies = Rc::new(RefCell::new(Vec::new()));
+        let record = copies.clone();
+        cx.update(|cx| cx.isolate_clipboard(move |item| record.borrow_mut().push(item.clone())));
         assert_eq!(cx.update(|cx| cx.read_from_clipboard()), None);
         cx.update(|cx| cx.write_to_clipboard(item("private")));
-        cx.update(|cx| cx.isolate_clipboard());
+        cx.update(|cx| cx.isolate_clipboard(|_| panic!("the first listener stays")));
+        assert!(cx.update(|cx| cx.write_to_clipboard(item("private"))));
+        assert_eq!(*copies.borrow(), [item("private"), item("private")]);
         assert_eq!(
             cx.update(|cx| cx.read_from_clipboard()),
             Some(item("private"))
@@ -4628,7 +4687,7 @@ mod test {
         cx.update(|cx| cx.write_to_primary(item("shared")));
         assert_eq!(platform.read_from_primary(), Some(item("shared")));
 
-        cx.update(|cx| cx.isolate_clipboard());
+        cx.update(|cx| cx.isolate_clipboard(|_| panic!("a selection is not a copy")));
         assert_eq!(cx.update(|cx| cx.read_from_primary()), None);
         cx.update(|cx| cx.write_to_primary(item("private")));
         assert_eq!(

@@ -3,6 +3,7 @@ package com.ardia.android.ui
 import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animate
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -11,12 +12,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -28,10 +31,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -39,12 +40,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,6 +60,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -64,21 +70,18 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ardia.android.browse.Browser
-import com.ardia.android.browse.SearchSession
 import com.ardia.android.reading.BrowseForMeRow
 import com.ardia.android.theme.MaterialType
 import com.ardia.browser.SystemTrust
@@ -90,7 +93,6 @@ import com.ardia.design.Radius
 import com.ardia.design.SemanticColors
 import com.ardia.design.Spacing
 import com.ardia.design.TextRole
-import com.ardia.mobile.CancelToken
 import com.ardia.mobile.RemoteSuggestions
 import com.ardia.mobile.SearchScopeInfo
 import com.ardia.mobile.InputKind
@@ -100,17 +102,26 @@ import com.ardia.mobile.SuggestOptions
 import com.ardia.mobile.Suggestion
 import com.ardia.mobile.ViewPinnedTile
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 
-internal data class SearchRows<T>(val query: String, val local: List<T>, val merged: List<T>? = null) {
+internal data class SearchRows<T>(val query: String, val local: List<T>, val merged: List<T>? = null, val held: List<T> = emptyList()) {
     fun shown(text: String, incognito: Boolean): List<T> = when {
-        query != text -> emptyList()
+        text.isBlank() -> emptyList()
         incognito -> local
-        else -> merged ?: local
+        else -> merged ?: (local + held)
+    }
+
+    fun followedBy(query: String, items: List<T>, key: (T) -> String): SearchRows<T> {
+        val fresh = items.mapTo(HashSet(), key)
+        val previous = local.mapTo(HashSet(), key)
+        val web = merged ?: held
+        val room = (merged ?: (local + held)).size - items.size
+        val kept = if (web.isEmpty()) emptyList() else web.filter { key(it) !in previous } + local
+        return SearchRows(query, items, held = kept.filter { key(it) !in fresh }.take(room.coerceAtLeast(0)))
     }
 }
 
@@ -131,14 +142,20 @@ private suspend fun remoteSuggestions(browser: Browser, query: String): RemoteSu
     }
 }
 
-private const val REMOTE_SUGGESTION_PAUSE_MS = 160L
+internal fun isVersionAddress(text: String, scoped: Boolean): Boolean {
+    if (scoped) return false
+    return when (text.trim().removeSuffix("/").lowercase()) {
+        "ardia://version", "chrome://version" -> true
+        else -> false
+    }
+}
 
 @Composable
-fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<Float, *>, onVoiceSearch: () -> Unit = {}) {
+internal fun SearchSheet(browser: Browser, search: OpenSearch, progress: Animatable<Float, *>, onVoiceSearch: () -> Unit, leaving: Boolean) {
+    val (session, incognito) = search
     val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    val incognito by browser.incognito.collectAsState()
     val snapshot by browser.snapshot.collectAsState()
     val selected by browser.selectedTab.collectAsState()
     val syncState = syncStateOf(rememberAndroidSync())
@@ -150,7 +167,7 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
         val text = withContext(Dispatchers.IO) { readClipboardQuery(context) }
         val isUrl = if (text != null) {
             withContext(Dispatchers.Default) {
-                runCatching { browser.store.omnibox.classify(text) is InputKind.Url }.getOrDefault(false)
+                isVersionAddress(text, false) || runCatching { browser.store.omnibox.classify(text) is InputKind.Url }.getOrDefault(false)
             }
         } else false
         clipboardText = text
@@ -159,22 +176,25 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
     val keyboard = LocalSoftwareKeyboardController.current
     val reduceMotion = LocalReduceMotion.current
     val anchors = LocalSearchAnchors.current
-    var typed by remember(session.serial) { mutableStateOf(session.text) }
-    var completion by remember(session.serial) { mutableStateOf("") }
-    var preventInline by remember(session.serial) { mutableStateOf(false) }
-    var field by remember(session.serial) { mutableStateOf(TextFieldValue(session.text, TextRange(0, session.text.length))) }
+    val address = remember(session.serial) { AddressText(session.text) }
+    val typed = address.typed
     var results by remember(session.serial) { mutableStateOf<SearchRows<Suggestion>?>(null) }
-    val rows = results?.shown(typed, incognito).orEmpty()
     var searchScope by remember(session.serial) { mutableStateOf<SearchScopeInfo?>(null) }
+    val versionAddress = isVersionAddress(typed, searchScope != null)
+    val rows = if (versionAddress) emptyList() else results?.shown(typed, incognito).orEmpty()
     var offered by remember(session.serial) { mutableStateOf<SearchScopeInfo?>(null) }
     var closing by remember(session.serial) { mutableStateOf(false) }
     val anchor = remember(session.serial) { anchors.rect(session.origin) }
     val anchored = anchor != null && !reduceMotion
     val fieldBounds = remember(session.serial) { mutableStateOf<Rect?>(null) }
+    val fieldAtStart = remember(session.serial) { mutableStateOf<Rect?>(null) }
     val stageOrigin = remember { mutableStateOf(Offset.Zero) }
     val focus = remember { FocusRequester() }
+    val dismiss: () -> Unit = { closing = true }
+    val pull = rememberSearchPull(session.serial, dismiss)
     LaunchedEffect(session.serial, closing) {
         if (closing) {
+            pull.close()
             keyboard?.hide()
             progress.animateTo(0f, BrowserMotion.fade.spec())
             if (browser.search.value?.serial == session.serial) browser.cancelSearch()
@@ -184,74 +204,77 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
             progress.animateTo(1f, SearchMorph.openSpec(reduceMotion))
         }
     }
-    val dismiss: () -> Unit = { closing = true }
-    BackHandler(onBack = dismiss)
-    fun showCompletion(query: String, found: String) {
-        applyCompletion(query, found, preventInline) { c ->
-            completion = c
-            field = TextFieldValue(query + c, TextRange(query.length, query.length + c.length))
-        }
-        offered = runCatching { browser.store.omnibox.offeredSearchScope(query, completion) }.getOrNull()
+    LaunchedEffect(session.serial, leaving) { if (leaving) pull.close() }
+    OpensWithItsKeyboard(session.serial, pull, reduceMotion)
+    BackHandler(enabled = !leaving, onBack = dismiss)
+    fun showLocal(query: String, items: List<Suggestion>, completion: String): Boolean {
+        if (!address.complete(query, completion)) return false
+        results = results?.followedBy(query, items) { it.rowKey() } ?: SearchRows(query, items)
+        offered = runCatching { browser.store.omnibox.offeredSearchScope(query, address.completion) }.getOrNull()
+        return true
     }
     fun warm(query: String) {
-        if (query.isBlank()) {
+        if (query.isBlank() || isVersionAddress(query, false)) {
             results = null
             offered = null
             return
         }
-        val local = runCatching { browser.store.omnibox.suggestWarm(query, options(browser, selected?.id, selected?.url, preventInline, noRemote)) }.getOrNull() ?: return
-        results = SearchRows(query, local.items)
-        showCompletion(query, local.completion)
+        val local = runCatching { browser.store.omnibox.suggestWarm(query, options(browser, selected?.id, selected?.url, address.preventInline, noRemote)) }.getOrNull() ?: return
+        showLocal(query, local.items, local.completion)
     }
-    fun enterScope(next: SearchScopeInfo) {
+    fun enterScope(next: SearchScopeInfo, from: TextFieldValue = address.field) {
         searchScope = next
         offered = null
-        typed = ""
-        completion = ""
         results = null
-        field = TextFieldValue("")
+        address.startScope(from)
     }
     fun leaveScope() {
         searchScope = null
-        warm(typed)
+        address.endScope()
+        warm(address.typed)
     }
-    LaunchedEffect(session.serial, typed, incognito, preventInline, searchScope) {
-        val query = typed
-        if (searchScope != null) return@LaunchedEffect
-        if (query.isBlank()) {
+    SuggestWhileOpen(
+        search = search,
+        leaving = closing || leaving,
+        query = if (versionAddress) "" else typed,
+        preventInline = address.preventInline,
+        scope = searchScope,
+        clear = {
             results = null
-            completion = ""
             offered = null
-            return@LaunchedEffect
-        }
-        val token = CancelToken()
-        try {
-            if (results?.query != query) {
+        },
+        local = { token ->
+            if (results?.query == typed) {
+                true
+            } else {
                 val local = withContext(Dispatchers.Default) {
                     runCatching {
-                        browser.store.omnibox.suggestWarm(query, options(browser, selected?.id, selected?.url, preventInline, noRemote))
+                        browser.store.omnibox.suggestWarm(typed, options(browser, selected?.id, selected?.url, address.preventInline, noRemote))
                     }.getOrNull()
-                } ?: browser.store.suggest(query, options(browser, selected?.id, selected?.url, preventInline, noRemote), token)
-                results = SearchRows(query, local.items)
-                showCompletion(query, local.completion)
+                } ?: browser.store.suggest(typed, options(browser, selected?.id, selected?.url, address.preventInline, noRemote), token)
+                showLocal(typed, local.items, local.completion)
             }
-            if (!incognito) {
-                delay(REMOTE_SUGGESTION_PAUSE_MS)
-                val remote = remoteSuggestions(browser, query)
-                if (remote.queries.isNotEmpty() || remote.sites.isNotEmpty()) {
-                    val merged = browser.store.suggest(query, options(browser, selected?.id, selected?.url, preventInline, remote), token)
-                    results?.takeIf { it.query == query }?.let { results = it.copy(merged = merged.items) }
-                }
+        },
+        remote = { token ->
+            val remote = remoteSuggestions(browser, typed)
+            if (remote.queries.isNotEmpty() || remote.sites.isNotEmpty()) {
+                val merged = browser.store.suggest(typed, options(browser, selected?.id, selected?.url, address.preventInline, remote), token)
+                results?.takeIf { it.query == typed }?.let { results = it.copy(merged = merged.items) }
+            } else {
+                results?.takeIf { it.query == typed }?.let { results = it.copy(held = emptyList()) }
             }
-        } catch (cancelled: CancellationException) {
-            token.cancel()
-            throw cancelled
-        } catch (error: Exception) {
-            token.cancel()
-        }
-    }
-    val submit = { text: String ->
+        },
+        failed = { results = results?.takeIf { it.query == typed }?.copy(held = emptyList()) },
+    )
+    val submit = submit@{ text: String ->
+        if (browser.search.value?.serial != session.serial) return@submit
         val active = searchScope
+        if (isVersionAddress(text, active != null)) {
+            browser.cancelSearch()
+            SettingsNav.request(SettingsPane.About)
+            browser.openSettings()
+            return@submit
+        }
         val url = if (active != null && text.isNotBlank()) browser.store.omnibox.scopedSearchUrl(active, text.trim()) else null
         if (url != null) browser.go(url, TabOrigin.SEARCH) else browser.submit(text)
     }
@@ -261,10 +284,11 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
             .onGloballyPositioned { stageOrigin.value = it.positionInRoot() }
             .drawWithContent {
                 val t = progress.value
-                drawRect(scheme.scrim, alpha = SearchMorph.scrimAlpha(t))
+                drawRect(scheme.scrim, alpha = SearchMorph.scrimAlpha(t) * SearchDismiss.scrimShare(pull.pull))
                 drawContent()
                 if (anchored && t < 1f) {
-                    val frame = SearchMorph.morphFrame(anchor, fieldBounds.value ?: anchor, t)
+                    val field = fieldBounds.value ?: anchor
+                    val frame = if (closing) SearchMorph.morphFrame(anchor, field, t) else SearchMorph.openingFrame(anchor, fieldAtStart.value ?: field, field, t)
                     drawRoundRect(
                         color = scheme.surfaceContainerHigh,
                         topLeft = frame.topLeft - stageOrigin.value,
@@ -279,9 +303,10 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
         Surface(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .pullsDown(pull)
                 .graphicsLayer {
-                    translationY = if (reduceMotion) 0f else SearchMorph.riseOffset(progress.value, size.height)
-                    alpha = progress.value.coerceIn(0f, 1f)
+                    translationY = if (reduceMotion || (anchored && !closing)) 0f else SearchMorph.riseOffset(progress.value, size.height)
+                    alpha = if (reduceMotion || closing) progress.value.coerceIn(0f, 1f) else SearchMorph.panelAlpha(progress.value)
                 }
                 .widthIn(max = 720.dp)
                 .fillMaxWidth()
@@ -290,19 +315,20 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
             shape = Corners.top(Radius.panel),
             color = scheme.surfaceContainerLow,
         ) {
-            Column(Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
+            Column(Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars).union(WindowInsets(bottom = pull.heldRoom)))) {
                 Box(Modifier.align(Alignment.CenterHorizontally).padding(top = 12.dp, bottom = 8.dp).size(32.dp, 4.dp).clip(CircleShape).background(scheme.onSurfaceVariant.copy(alpha = 0.4f)))
                 if (incognito && typed.isBlank() && searchScope == null) {
                     Row(Modifier.padding(horizontal = 28.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        IncognitoMark(48.dp, scheme.onSurfaceVariant, closed = true)
+                        IncognitoMark(48.dp, scheme.onSurfaceVariant, glances = true)
                         Text("You’re browsing Incognito", style = MaterialType.titleMedium, color = scheme.onSurfaceVariant)
                     }
                 }
                 val clip = clipboardText
                 if (typed.isBlank() && searchScope == null && clip != null) {
-                    PasteSuggestionRow(
+                    SearchActionRow(
+                        title = if (clipboardIsUrl) "Paste and Go" else "Paste and Search",
+                        icon = ArdiaSymbols.docOnDoc,
                         text = clip,
-                        isUrl = clipboardIsUrl,
                         onActivate = { submit(clip) },
                         modifier = Modifier.padding(start = Spacing.page, end = Spacing.page, bottom = Spacing.tight),
                     )
@@ -319,7 +345,15 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
                         modifier = Modifier.padding(bottom = Spacing.tight),
                     )
                 }
-                if (typed.isNotBlank() && searchScope == null) {
+                if (versionAddress) {
+                    SearchActionRow(
+                        title = SettingsPane.About.title,
+                        icon = ArdiaSymbols.info,
+                        text = typed.trim(),
+                        onActivate = { submit(typed) },
+                        modifier = Modifier.padding(start = Spacing.page, end = Spacing.page, bottom = Spacing.tight),
+                    )
+                } else if (typed.isNotBlank() && searchScope == null) {
                     BrowseForMeRow(
                         query = typed,
                         isPrivate = incognito,
@@ -327,29 +361,27 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
                         modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
                     )
                 }
-                LazyColumn(
+                SuggestionList(
+                    query = results?.query,
+                    rows = rows,
+                    key = { it.rowKey() },
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 340.dp).padding(horizontal = Spacing.page),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.micro),
-                ) {
-                    itemsIndexed(rows, key = { _, row -> row.rowKey() }) { index, row ->
-                        SuggestionRow(
-                            row = row,
-                            shape = segmentShape(index, rows.size),
-                            onActivate = {
-                                when (row) {
-                                    is Suggestion.Page -> row.tabId?.let(browser::switchToTab) ?: browser.go(row.url, TabOrigin.TYPED)
-                                    is Suggestion.Search -> browser.go(row.url, TabOrigin.SEARCH)
-                                    is Suggestion.Calc -> browser.go(row.url, TabOrigin.SEARCH)
-                                }
-                            },
-                            onRefine = { text ->
-                                typed = text
-                                completion = ""
-                                field = TextFieldValue(text, TextRange(text.length))
-                                warm(text)
-                            },
-                        )
-                    }
+                ) { index, row ->
+                    SuggestionRow(
+                        row = row,
+                        shape = segmentShape(index, rows.size),
+                        onActivate = {
+                            when (row) {
+                                is Suggestion.Page -> row.tabId?.let(browser::switchToTab) ?: browser.go(row.url, TabOrigin.TYPED)
+                                is Suggestion.Search -> browser.go(row.url, TabOrigin.SEARCH)
+                                is Suggestion.Calc -> browser.go(row.url, TabOrigin.SEARCH)
+                            }
+                        },
+                        onRefine = { text ->
+                            address.replace(text)
+                            warm(text)
+                        },
+                    )
                 }
                 offered?.takeIf { searchScope == null }?.let { offer ->
                     OfferedScopeChip(offer, onEnter = { enterScope(offer) }, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp))
@@ -359,7 +391,10 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                         .fillMaxWidth()
                         .height(Bar.field)
-                        .onGloballyPositioned { fieldBounds.value = it.rootRect() }
+                        .onGloballyPositioned {
+                            fieldBounds.value = it.rootRect()
+                            if (fieldAtStart.value == null) fieldAtStart.value = fieldBounds.value
+                        }
                         .graphicsLayer { alpha = SearchMorph.fieldAlpha(anchored, progress.value) }
                         .clip(CircleShape)
                         .background(scheme.surfaceContainerHigh)
@@ -373,62 +408,46 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
                         },
                         modifier = Modifier.size(44.dp, Bar.touchTarget).semantics { contentDescription = if (incognito) "Incognito, On" else "Incognito, Off" },
                     ) {
-                        IncognitoMark(Bar.icon, if (incognito) scheme.primary else scheme.onSurfaceVariant, closed = incognito)
+                        IncognitoMark(Bar.icon, if (incognito) scheme.primary else scheme.onSurfaceVariant)
                     }
                     searchScope?.let { SearchScopePill(it, onExit = ::leaveScope) }
                     Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                        if (field.text.isEmpty()) Text(SearchScopeRules.placeholder(searchScope), style = MaterialType.bodyLarge, color = scheme.onSurfaceVariant, maxLines = 1)
-                        BasicTextField(
-                            value = field,
-                            onValueChange = { next ->
-                                if (next.text == field.text) {
-                                    if (completion.isNotEmpty() && next.selection != field.selection) {
-                                        typed = next.text
-                                        completion = ""
+                        if (address.typed.isEmpty()) Text(SearchScopeRules.placeholder(searchScope), style = MaterialType.bodyLarge, color = scheme.onSurfaceVariant, maxLines = 1)
+                        NoPersonalizedLearning(incognito) {
+                            AddressField(
+                                address,
+                                onEdit = { next ->
+                                    if (next.text != address.field.text && searchScope == null) {
+                                        val keyword = SearchScopeRules.keywordBeforeSpace(address.typed, address.typedIn(next))
+                                        val keywordScope = keyword?.let { runCatching { browser.store.omnibox.keywordSearchScope(it) }.getOrNull() }
+                                        if (keywordScope != null) {
+                                            enterScope(keywordScope, next)
+                                            return@AddressField
+                                        }
                                     }
-                                    field = next
-                                    return@BasicTextField
-                                }
-                                if (searchScope == null) {
-                                    val keyword = SearchScopeRules.keywordBeforeSpace(typed, next.text)
-                                    val keywordScope = keyword?.let { runCatching { browser.store.omnibox.keywordSearchScope(it) }.getOrNull() }
-                                    if (keywordScope != null) {
-                                        enterScope(keywordScope)
-                                        return@BasicTextField
-                                    }
-                                }
-                                preventInline = next.text.length < typed.length + completion.length && next.text.length <= typed.length
-                                typed = next.text
-                                completion = ""
-                                field = next
-                            },
-                            singleLine = true,
-                            textStyle = MaterialType.bodyLarge.copy(color = scheme.onSurface),
-                            cursorBrush = SolidColor(scheme.secondary),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go, autoCorrectEnabled = false),
-                            keyboardActions = KeyboardActions(onGo = { submit(field.text) }),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(focus)
-                                .onPreviewKeyEvent { event ->
-                                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                                    when {
-                                        event.key == Key.Backspace && SearchScopeRules.exitsOnBackspace(field.text, searchScope != null) -> { leaveScope(); true }
-                                        event.key == Key.Tab && searchScope == null && offered != null -> { offered?.let(::enterScope); true }
-                                        else -> false
-                                    }
-                                }
-                                .semantics { contentDescription = "Address" },
-                        )
+                                    address.edit(next)
+                                    if (!address.scoped) searchScope = null
+                                },
+                                onGo = { submit(address.entered) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(focus)
+                                    .onPreviewKeyEvent { event ->
+                                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                        when {
+                                            event.key == Key.Tab && searchScope == null && offered != null -> { offered?.let { enterScope(it) }; true }
+                                            else -> false
+                                        }
+                                    },
+                            )
+                        }
                     }
-                    if (field.text.isNotEmpty() || searchScope != null) {
+                    if (address.typed.isNotEmpty() || searchScope != null) {
                         BarIconButton(ArdiaSymbols.xmarkCircleFill, "Clear Text", {
                             searchScope = null
                             offered = null
-                            typed = ""
-                            completion = ""
                             results = null
-                            field = TextFieldValue("")
+                            address.replace("")
                         }, width = 44.dp)
                     } else {
                         BarIconButton(ArdiaSymbols.mic, "Voice Search", onVoiceSearch, width = 44.dp)
@@ -436,6 +455,66 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun rememberSearchPull(serial: Long, onDismiss: () -> Unit): SearchPull {
+    val scope = rememberCoroutineScope()
+    val screen by rememberUpdatedState(LocalDensity.current)
+    val ime = WindowInsets.ime
+    val target = WindowInsets.imeAnimationTarget
+    val window = LocalWindowInfo.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val haptic = LocalHapticFeedback.current
+    val reduceMotion by rememberUpdatedState(LocalReduceMotion.current)
+    return remember(serial) {
+        SearchPull(scope, object : SearchPullHost {
+            override val density get() = screen.density
+            override val height get() = window.containerSize.height.toFloat()
+            override val keyboardRoom get() = ime.getBottom(screen)
+
+            override fun hideKeyboard() {
+                keyboard?.hide()
+            }
+
+            override fun showKeyboard() {
+                keyboard?.show()
+            }
+
+            override fun dismiss() {
+                haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                onDismiss()
+            }
+
+            override suspend fun glide(from: Float, to: Float, move: (Float) -> Unit) =
+                animate(from, to, animationSpec = BrowserMotion.returnSpec(reduceMotion)) { value, _ -> move(value) }
+
+            override suspend fun keyboardBack(room: Int) {
+                withTimeoutOrNull(SearchDismiss.KEYBOARD_RETURN_MILLIS) { snapshotFlow { ime.getBottom(screen) }.first { it >= room } }
+            }
+
+            override suspend fun keyboardOpens(room: Int) = withContext(Dispatchers.Main) {
+                untilKeyboardStands(room, { ime.getBottom(screen) }, { target.getBottom(screen) })
+            }
+        })
+    }
+}
+
+@Composable
+internal fun <T> SuggestionList(query: String?, rows: List<T>, key: (T) -> String, modifier: Modifier = Modifier, row: @Composable (Int, T) -> Unit) {
+    val list = rememberLazyListState()
+    DisposableEffect(query) {
+        list.requestScrollToItem(0)
+        onDispose { }
+    }
+    DisposableEffect(rows.firstOrNull()?.let(key)) {
+        if (!list.canScrollBackward) list.requestScrollToItem(0)
+        onDispose { }
+    }
+    LazyColumn(modifier, list, verticalArrangement = Arrangement.spacedBy(Spacing.micro)) {
+        itemsIndexed(rows, key = { _, item -> key(item) }) { index, item -> row(index, item) }
     }
 }
 
@@ -449,10 +528,6 @@ private fun options(browser: Browser, tabId: String?, url: String?, preventInlin
     preventInline = preventInline,
     remote = remote,
 )
-
-private inline fun applyCompletion(query: String, completion: String, prevented: Boolean, set: (String) -> Unit) {
-    if (prevented || completion.isEmpty() || query.endsWith(' ')) set("") else set(completion)
-}
 
 fun Suggestion.rowKey(): String = when (this) {
     is Suggestion.Page -> key
@@ -543,9 +618,8 @@ private fun readClipboardQuery(context: android.content.Context): String? {
 }
 
 @Composable
-private fun PasteSuggestionRow(text: String, isUrl: Boolean, onActivate: () -> Unit, modifier: Modifier = Modifier) {
+private fun SearchActionRow(title: String, icon: ImageVector, text: String, onActivate: () -> Unit, modifier: Modifier = Modifier) {
     val colors = SemanticColors.current
-    val title = if (isUrl) "Paste and Go" else "Paste and Search"
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -558,7 +632,7 @@ private fun PasteSuggestionRow(text: String, isUrl: Boolean, onActivate: () -> U
         horizontalArrangement = Arrangement.spacedBy(Spacing.small),
     ) {
         Box(Modifier.size(Spacing.section).clip(Corners.tile).background(colors.rest), contentAlignment = Alignment.Center) {
-            Symbol(ArdiaSymbols.docOnDoc, size = Bar.fieldIcon, tint = colors.accent)
+            Symbol(icon, size = Bar.fieldIcon, tint = colors.accent)
         }
         SuggestionText(title, text, Modifier.weight(1f))
     }

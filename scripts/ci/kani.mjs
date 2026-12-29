@@ -10,13 +10,16 @@
 // declare for that suite, so a proof hidden behind a cfg, or in a module nothing includes, can't go unnoticed.
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { declaredHarnesses, linuxCfg, reachableHarnesses } from "./kani-harnesses.mjs";
 
 export const REPO = fileURLToPath(new URL("../../", import.meta.url));
 export const REGISTRY = "scripts/ci/kani-suites.json";
-const EVERY_SUITE = [REGISTRY, "scripts/ci/kani.mjs", "scripts/ci/kani-harnesses.mjs", ".github/workflows/kani.yml"];
+export const PR_BLOCKING_SUITES = new Set(["desktop-transitions", "desktop-transitions-glass", "state"]);
+const EVERY_SUITE = [REGISTRY, "scripts/ci/kani.mjs", "scripts/ci/kani-harnesses.mjs", ".github/workflows/verify-formal.yml"];
+const SLOW_PROOF_SECONDS = 180;
 const STANDALONE_FLAGS = "--edition=2024 -Copt-level=1";
 
 function git(root, ...args) {
@@ -42,7 +45,7 @@ export function workspacePackages(root, workspace) {
     if (!name) continue;
     const beforeDev = text.split(/^\[(?:target\.[^\n]*\.)?dev-dependencies\b[^\n]*\]/m);
     const shipped = [beforeDev[0], ...beforeDev.slice(1).map((part) => part.slice(Math.max(0, part.search(/^\[/m))))].join("\n");
-    const dependencies = [...shipped.matchAll(/^((?:ardia|gpui)[\w-]*)(?:\.workspace)?\s*=/gm)].map((match) => match[1]);
+    const dependencies = [...shipped.matchAll(/^([\w-]+)(?:\.workspace)?\s*=/gm)].map((match) => match[1]);
     packages.set(name, { name, directory: posix.dirname(manifest), dependencies });
   }
   return packages;
@@ -50,8 +53,7 @@ export function workspacePackages(root, workspace) {
 
 function suitePackages(suite, root) {
   const local = workspacePackages(root, suite.workspace ?? ".");
-  const shared = workspacePackages(root, "packages/core-rs");
-  return new Map([...shared, ...local]);
+  return local;
 }
 
 function closure(names, packages) {
@@ -67,7 +69,7 @@ function closure(names, packages) {
   return [...seen].map((name) => packages.get(name));
 }
 
-const samePackages = (a, b) => (a.workspace ?? ".") === (b.workspace ?? ".") && a.packages?.join() === b.packages?.join();
+const sameTarget = (a, b) => (a.workspace ?? ".") === (b.workspace ?? ".") && a.packages?.join() === b.packages?.join() && a.manifest === b.manifest && a.file === b.file;
 
 function dividePart(suite, harnesses, root) {
   if (suite.proofs) {
@@ -75,7 +77,7 @@ function dividePart(suite, harnesses, root) {
     if (missing.length) throw new Error(`suite ${suite.name} names proofs that don't exist: ${missing.join(", ")}`);
     return { harnesses: harnesses.filter((harness) => suite.proofs.includes(harness.name)), divided: true };
   }
-  const named = readRegistry(root).suites.filter((other) => other.proofs && samePackages(other, suite)).flatMap((other) => other.proofs);
+  const named = readRegistry(root).suites.filter((other) => other.proofs && sameTarget(other, suite)).flatMap((other) => other.proofs);
   return { harnesses: harnesses.filter((harness) => !named.includes(harness.name)), divided: named.length > 0 };
 }
 
@@ -84,7 +86,7 @@ export function suiteHarnesses(suite, root = REPO) {
   if (!suite.packages) {
     const entry = suite.file ?? suite.root;
     const { harnesses, files } = reachableHarnesses(root, entry, cfg);
-    return { harnesses, inputs: [...files, ...(suite.manifest ? [suite.manifest] : [])], directories: [] };
+    return { ...dividePart(suite, harnesses, root), inputs: [...files, ...(suite.manifest ? [suite.manifest] : [])], directories: [] };
   }
   const packages = suitePackages(suite, root);
   const harnesses = suite.packages.flatMap((name) => {
@@ -93,8 +95,7 @@ export function suiteHarnesses(suite, root = REPO) {
     return reachableHarnesses(root, `${found.directory}/src/lib.rs`, cfg).harnesses;
   });
   const directories = closure(suite.packages, packages).map((found) => `${found.directory}/`);
-  const workspaces = [".", "packages/core-rs"].filter((workspace) => workspace === (suite.workspace ?? ".") || directories.some((directory) => directory.startsWith(`${workspace}/`)));
-  const inputs = workspaces.flatMap((workspace) => ["Cargo.toml", "Cargo.lock"].map((file) => posix.join(workspace, file)));
+  const inputs = ["Cargo.toml", "Cargo.lock"];
   return { ...dividePart(suite, harnesses, root), inputs, directories };
 }
 
@@ -111,7 +112,7 @@ export function checkCoverage(root = REPO, files = trackedFiles(root)) {
   for (const { file, fn, at } of declared) {
     if (!covered.has(`${file}@${at}`)) {
       problems.push(
-        `${file}: proof ${fn} is in no suite, so nothing ever runs it. Add its crate or file to ${REGISTRY}, or include the module from crates/ardia-app/proofs/lib.rs`,
+        `${file}: proof ${fn} is in no suite, so nothing ever runs it. Add its crate or file to ${REGISTRY}, or include the module from crates/app/proofs/lib.rs`,
       );
     }
   }
@@ -130,11 +131,26 @@ export function affectedSuites(changed, root = REPO) {
 
 export function ciJobs(suites) {
   const jobs = new Map();
-  for (const { name, batch = name } of suites) jobs.set(batch, [...(jobs.get(batch) ?? []), name]);
-  return [...jobs].map(([name, names]) => ({ name, suites: names.join(" ") }));
+  for (const suite of suites) {
+    const batch = suite.batch ?? suite.name;
+    const entry = jobs.get(batch) ?? { name: batch, names: [], targetCache: null };
+    entry.names.push(suite.name);
+    if (suite.targetCache) {
+      if (entry.targetCache && entry.targetCache !== suite.targetCache) {
+        throw new Error(`Kani batch ${batch} mixes targetCache ${entry.targetCache} and ${suite.targetCache}`);
+      }
+      entry.targetCache = suite.targetCache;
+    }
+    jobs.set(batch, entry);
+  }
+  return [...jobs.values()].map(({ name, names, targetCache }) => ({
+    name,
+    suites: names.join(" "),
+    ...(targetCache ? { target_cache: targetCache, save_target_cache: name === targetCache } : {}),
+  }));
 }
 
-export function kaniCommand(suite, { harness, exact, targetDir = `target/kani/${suite.name}` } = {}) {
+export function kaniCommand(suite, { harness, exact, targetDir = suite.targetDir ?? `target/kani/${suite.name}` } = {}) {
   const filter = exact ? ["--exact", ...exact.flatMap((name) => ["--harness", name])] : harness ? ["--harness", harness] : [];
   if (suite.file) {
     return {
@@ -194,40 +210,117 @@ export function judge(expected, results) {
   return problems;
 }
 
-function stream(command, args, options) {
+export const slowProofs = (results) =>
+  results
+    .filter((result) => result.seconds > SLOW_PROOF_SECONDS)
+    .map((result) => `${result.name} took ${Math.round(result.seconds)} s, over ${SLOW_PROOF_SECONDS} s: dividing its suite can't help, so make the proof cheaper (.agents/guides/formal-verification.md)`);
+
+function stream(command, args, options, { buffer = false } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
-    const keep = (target) => (chunk) => {
+    const chunks = [];
+    const keep = (target, kind) => (chunk) => {
       output += chunk;
-      target.write(chunk);
+      if (buffer) chunks.push([kind, chunk]);
+      else target.write(chunk);
     };
-    child.stdout.setEncoding("utf8").on("data", keep(process.stdout));
-    child.stderr.setEncoding("utf8").on("data", keep(process.stderr));
+    child.stdout.setEncoding("utf8").on("data", keep(process.stdout, "stdout"));
+    child.stderr.setEncoding("utf8").on("data", keep(process.stderr, "stderr"));
     child.on("error", reject);
-    child.on("close", (code) => resolve({ code, output }));
+    child.on("close", (code) => resolve({ code, output, chunks }));
   });
 }
 
-async function runSuite(name, { harness, summary }, root = REPO) {
+function flushBuffered(chunks) {
+  for (const [kind, chunk] of chunks) {
+    (kind === "stderr" ? process.stderr : process.stdout).write(chunk);
+  }
+}
+
+function suiteTargetKey(suite, name) {
+  return suite ? posix.normalize(suite.targetDir ?? `target/kani/${suite.name}`) : `missing:${name}`;
+}
+
+async function runSuite(name, { harness, summary, buffer = false }, root = REPO) {
   const suite = readRegistry(root).suites.find((candidate) => candidate.name === name);
-  if (!suite) throw new Error(`no suite called ${name}`);
+  if (!suite) return { summaryMarkdown: "", error: `no suite called ${name}` };
   const { harnesses, divided } = suiteHarnesses(suite, root);
   const declared = harnesses.map((found) => found.name);
   const expected = harness ? declared.filter((found) => found.includes(harness)) : declared;
-  if (!expected.length) throw new Error(`${name} has no proof matching ${harness}`);
+  if (!expected.length) return { summaryMarkdown: "", error: `${name} has no proof matching ${harness}` };
   const { command, args, env, cwd } = kaniCommand(suite, { harness, exact: divided ? expected : undefined });
-  const { code, output } = await stream(command, args, { cwd: join(root, cwd), env: { ...process.env, ...env } });
+  const { code, output, chunks } = await stream(command, args, { cwd: join(root, cwd), env: { ...process.env, ...env } }, { buffer });
+  if (buffer) flushBuffered(chunks);
   const results = parseResults(output);
   const problems = judge(expected, results);
+  for (const slow of slowProofs(results)) console.log(`::warning title=Slow Kani proof::${slow}`);
   if (code !== 0 && !problems.length) problems.push(`${command} exited ${code}`);
+  let summaryMarkdown = "";
   if (summary) {
     const slowest = [...results].sort((a, b) => (b.seconds ?? 0) - (a.seconds ?? 0));
     const rows = slowest.map((result) => `| ${result.name} | ${result.ok ? "proved" : "**failed**"} | ${result.seconds?.toFixed(1) ?? "?"} s |`);
-    appendFileSync(summary, [`### Kani: ${name}`, "", "| Proof | Result | Solver |", "| - | - | - |", ...rows, "", ...problems.map((problem) => `- ${problem}`), ""].join("\n"));
+    summaryMarkdown = [`### Kani: ${name}`, "", "| Proof | Result | Solver |", "| - | - | - |", ...rows, "", ...problems.map((problem) => `- ${problem}`), ""].join("\n");
   }
-  if (problems.length) throw new Error(`${name}: ${problems.length} problem(s)\n${problems.map((problem) => `  ${problem}`).join("\n")}`);
+  if (problems.length) {
+    return { summaryMarkdown, error: `${name}: ${problems.length} problem(s)\n${problems.map((problem) => `  ${problem}`).join("\n")}` };
+  }
   console.log(`${name}: ${results.length} proofs verified`);
+  return { summaryMarkdown, error: null };
+}
+
+export async function runSuites(
+  names,
+  options = {},
+  root = REPO,
+  { runner = runSuite, concurrency = Math.max(1, Math.min(4, availableParallelism())) } = {},
+) {
+  const suites = new Map(readRegistry(root).suites.map((suite) => [suite.name, suite]));
+  const limit = Math.max(1, Math.min(concurrency, names.length));
+  const buffer = limit > 1;
+  const pending = names.map((name, index) => ({
+    index,
+    name,
+    targetKey: suiteTargetKey(suites.get(name), name),
+  }));
+  const summaries = new Array(names.length).fill("");
+  const failures = new Array(names.length).fill(null);
+  const inUseTargets = new Set();
+  const active = new Set();
+
+  const launch = (item) => {
+    inUseTargets.add(item.targetKey);
+    const task = Promise.resolve()
+      .then(() => runner(item.name, { ...options, buffer }, root))
+      .then((outcome) => {
+        if (outcome?.summaryMarkdown) summaries[item.index] = outcome.summaryMarkdown;
+        if (outcome?.error) failures[item.index] = outcome.error;
+      })
+      .catch((error) => {
+        failures[item.index] = error instanceof Error ? error.message : String(error);
+      })
+      .finally(() => {
+        inUseTargets.delete(item.targetKey);
+        active.delete(task);
+      });
+    active.add(task);
+  };
+
+  while (pending.length || active.size) {
+    while (active.size < limit) {
+      const next = pending.findIndex((item) => !inUseTargets.has(item.targetKey));
+      if (next < 0) break;
+      launch(pending.splice(next, 1)[0]);
+    }
+    if (active.size) await Promise.race(active);
+  }
+
+  if (options.summary) {
+    const combined = summaries.filter(Boolean).join("");
+    if (combined) appendFileSync(options.summary, combined);
+  }
+  const errors = failures.filter(Boolean);
+  if (errors.length) throw new Error(errors.join("\n"));
 }
 
 function option(args, name) {
@@ -245,15 +338,12 @@ export async function main([mode, ...args], root = REPO) {
   } else if (mode === "plan") {
     const base = option(args, "--base");
     if (!base && !args.includes("--all")) throw new Error("plan needs --all or --base <ref>");
-    const suites = base ? affectedSuites(git(root, "diff", "--name-only", `${base}...HEAD`), root) : readRegistry(root).suites;
+    let suites = base ? affectedSuites(git(root, "diff", "--name-only", `${base}...HEAD`), root) : readRegistry(root).suites;
+    if (args.includes("--pr-blocking")) suites = suites.filter((suite) => PR_BLOCKING_SUITES.has(suite.name));
     console.log(JSON.stringify(ciJobs(suites)));
   } else if (mode === "run" && args[0]) {
     const named = args.slice(0, args.findIndex((arg) => arg.startsWith("--")) >>> 0);
-    const failures = [];
-    for (const name of named) {
-      await runSuite(name, { harness: option(args, "--harness"), summary: option(args, "--summary") }, root).catch((error) => failures.push(error.message));
-    }
-    if (failures.length) throw new Error(failures.join("\n"));
+    await runSuites(named, { harness: option(args, "--harness"), summary: option(args, "--summary") }, root);
   } else {
     const help = readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1);
     console.log(help.slice(0, help.findIndex((line) => !line.startsWith("//"))).map((line) => line.replace(/^\/\/ ?/, "")).join("\n"));

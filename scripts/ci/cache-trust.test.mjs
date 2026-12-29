@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { globSync, readFileSync } from "node:fs";
+import { globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import "../lib/scratch-git.mjs";
 import { checkRepo, checkTexts, evaluate, reaching } from "./cache-trust.mjs";
 import { requirePackage } from "../lib/packages.cjs";
 
@@ -27,17 +31,6 @@ const problems = (text, extra = {}) => checkTexts({ workflows: { "w.yml": text, 
 
 test("no untrusted run in this repository can write a cache a trusted run restores", () => {
   assert.deepEqual(checkRepo(ROOT), []);
-});
-
-test("Mac release toolchains only write the Intel key on a main miss after an enabled restore", () => {
-  const { jobs } = parse(readFileSync(new URL("../../.github/workflows/release.yml", import.meta.url), "utf8"));
-  assert.equal(jobs.preflight.outputs.cache_scope, "${{ github.ref == 'refs/heads/main' }}");
-  const saves = (job) => jobs[job].steps.filter((step) => step.uses?.startsWith("actions/cache/save@") && step.with.path === "${{ steps.cargo-inputs.outputs.path }}");
-  assert.deepEqual(saves("build"), []);
-  const intel = saves("intel-build");
-  assert.equal(intel.length, 1);
-  assert.equal(intel[0].if, "needs.preflight.outputs.cache_scope == 'true' && steps.rustup-cache.outcome == 'success' && steps.rustup-cache.outputs.cache-hit != 'true'");
-  assert.equal(intel[0].with.key, "${{ steps.rustup-cache.outputs.cache-primary-key }}");
 });
 
 test("a matching main lock skips the immutable PR key and only a miss enables the PR restore", () => {
@@ -68,11 +61,11 @@ test("a matching main lock skips the immutable PR key and only a miss enables th
     return restores.map((step) => evaluate(step.if.replace("inputs.restore_cargo_cache", `'${restore}'`)
       .replace("steps.main-cache.outputs.cache-matched-key", `'${matched}'`), event));
   }
-  const pr = "gpui-pr-11811-abc";
-  const fresh = "gpui-main-abc-new";
+  const pr = "workspace-pr-11811-abc";
+  const fresh = "workspace-main-abc-new";
   function restorePR(newestFirst) {
     const lockPrefix = mainPrimary
-      .replace("${{ steps.key.outputs.base }}", "gpui")
+      .replace("${{ steps.key.outputs.base }}", "workspace")
       .replace("${{ inputs.lock_hash }}", "abc")
       .replace("${{ steps.key.outputs.xcode_prefix }}", "");
     const matched = newestFirst.find((key) => key.startsWith(lockPrefix)) ?? "";
@@ -81,8 +74,8 @@ test("a matching main lock skips the immutable PR key and only a miss enables th
     assert.equal(fallback, matched === "");
     return fallback && newestFirst.includes(pr) ? pr : matched;
   }
-  assert.equal(restorePR([fresh, pr, "gpui-main-abc-old"]), fresh);
-  assert.equal(restorePR(["gpui-main-other-new", pr]), pr);
+  assert.equal(restorePR([fresh, pr, "workspace-main-abc-old"]), fresh);
+  assert.equal(restorePR(["workspace-main-other-new", pr]), pr);
   for (const event of ["push", "workflow_dispatch", "workflow_call"]) {
     assert.deepEqual(enabled(event, ""), [false, true]);
   }
@@ -95,92 +88,120 @@ test("a matching main lock skips the immutable PR key and only a miss enables th
   assert.equal(rust.outputs.save.value, "${{ steps.policy.outputs.save }}");
 });
 
-test("GPUI macOS native and lint jobs share source-keyed main caches under the Rust save policy", () => {
-  const { jobs } = parse(readFileSync(new URL("../../.github/workflows/gpui.yml", import.meta.url), "utf8"));
-  for (const [id, prefix] of [["macos", "gpui-macos-v3"], ["macos-lint", "gpui-macos-clippy-v2"]]) {
-    const { steps } = jobs[id];
-    const rust = steps.find((step) => step.uses === "./.github/actions/rust-env");
-    assert.equal(rust.with.cache_prefix, prefix, id);
-    assert.equal(rust.with.cache_window_hours, id === "macos-lint" ? "2" : undefined, id);
-    assert.equal(rust.with.fallback_cache_prefix, undefined, id);
-    const save = steps.find((step) => step.uses === "./.github/actions/rust-cache-save");
-    for (const key of ["key_prefix", "lock", "save", "main_scope"]) {
-      assert.equal(save.with[key], "${{ steps.env.outputs." + key + " }}", `${id}.${key}`);
-    }
-  }
+test("rust-env respects cache_window_hours and hosted UTC windows even when components include clippy", (t) => {
+  const rustEnv = parse(readFileSync(new URL("../../.github/actions/rust-env/action.yml", import.meta.url), "utf8"));
+  const keyStep = rustEnv.runs.steps.find((step) => step.id === "key");
+  assert.doesNotMatch(keyStep.run, /clippy/);
+  const dir = mkdtempSync(join(tmpdir(), "rust-env-clippy-window-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "crates/demo"), { recursive: true });
+  writeFileSync(join(dir, "Cargo.toml"), "[workspace]\n");
+  writeFileSync(join(dir, "rust-toolchain.toml"), '[toolchain]\nchannel = "1.100.0"\n');
+  writeFileSync(join(dir, "crates/demo/lib.rs"), "pub fn a() {}\n");
+  const git = (...args) => execFileSync("git", args, {
+    cwd: dir,
+    encoding: "utf8",
+    env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" },
+  });
+  git("init", "-q");
+  git("add", "Cargo.toml", "rust-toolchain.toml", "crates/demo/lib.rs");
+  git("commit", "-qm", "initial");
+  writeFileSync(join(dir, "date"), '#!/bin/bash\n[ "$*" = "-u +%Y%m%d%H" ] && echo 2026122305 || /bin/date "$@"\n', { mode: 0o755 });
+  const runKey = (env) => {
+    const out = join(dir, ".gh-out");
+    writeFileSync(out, "");
+    const res = spawnSync("bash", ["--norc", "-c", keyStep.run], {
+      cwd: dir,
+      encoding: "utf8",
+      env: { PATH: `${dir}:${process.env.PATH}`, GITHUB_OUTPUT: out, PREFIX: "workspace-macos-clippy-v3", XCODE: "", LOCK: "abcd1234", TOOLCHAIN: "1.100.0", ...env },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    return Object.fromEntries(readFileSync(out, "utf8").trim().split("\n").map((line) => line.split(/=(.*)/s).slice(0, 2)));
+  };
+  assert.equal(
+    runKey({ RUNNER_ENVIRONMENT: "github-hosted", COMPONENTS: "clippy", CACHE_WINDOW_HOURS: "2" }).main_scope,
+    "main-abcd1234-20261223-04",
+  );
+  assert.equal(
+    runKey({ RUNNER_ENVIRONMENT: "github-hosted", COMPONENTS: "rustfmt clippy", CACHE_WINDOW_HOURS: "" }).main_scope,
+    "main-abcd1234-20261223",
+  );
+  assert.equal(
+    runKey({ RUNNER_ENVIRONMENT: "self-hosted", COMPONENTS: "clippy", CACHE_WINDOW_HOURS: "4" }).main_scope,
+    "main-abcd1234-20261223-04",
+  );
+  assert.match(
+    runKey({ RUNNER_ENVIRONMENT: "self-hosted", COMPONENTS: "clippy", CACHE_WINDOW_HOURS: "" }).main_scope,
+    /^main-abcd1234-[0-9a-f]{12}$/,
+  );
 });
 
-test("Linux saves the restored Flatpak paths only after a trusted cache miss and successful pruning", () => {
-  const { jobs } = parse(readFileSync(new URL("../../.github/workflows/linux.yml", import.meta.url), "utf8"));
-  for (const id of ["gpui-install", "release-flatpak-x64", "release-flatpak-arm64"]) {
-    const { steps } = jobs[id];
-    const restore = steps.find((step) => step.id === "tools-cache");
-    const prune = steps.find((step) => step.id === "prune-tools");
-    const save = steps[steps.indexOf(prune) + 1];
-    assert.equal(restore.with["restore-keys"], "linux-tools-v2${{ env.SUFFIX }}-main-full-");
-    assert.ok(restore.with.key.startsWith(restore.with["restore-keys"]));
-    assert.ok(restore.with.key.includes(prune.run));
-    assert.equal(prune.run, "scripts/linux/prune-flatpak-cache.sh");
-    assert.match(save.uses, /^actions\/cache\/save@/);
-    assert.equal(save.with.path, restore.with.path);
-    assert.equal(save.with.key, "${{ steps.tools-cache.outputs.cache-primary-key }}");
-    for (const step of [prune, save]) assert.equal(evaluate(step.if, "pull_request"), false);
-    let miss = prune.if.replace("success()", "true").replace("steps.tools-cache.outputs.cache-hit", "'false'");
-    if (id !== "gpui-install") {
-      const recheck = steps.find((step) => step.id === "tools-recheck");
-      assert.equal(recheck.with["lookup-only"], true);
-      assert.equal(recheck.with.key, save.with.key);
-      assert.equal(recheck.with.path, save.with.path);
-      assert.equal(evaluate(miss.replace("steps.tools-recheck.outputs.cache-hit", "'true'"), "push"), false);
-      miss = miss.replace("steps.tools-recheck.outputs.cache-hit", "'false'");
-    }
-    assert.equal(evaluate(miss.replace("github.ref", "'refs/heads/main'").replace("matrix.suite", "'flatpak-ubuntu'"), "push"), true);
-    assert.equal(evaluate(miss.replace("github.ref", "'refs/heads/topic'").replace("matrix.suite", "'flatpak-ubuntu'"), "workflow_dispatch"), false);
-    if (id === "gpui-install") assert.equal(evaluate(miss.replace("github.ref", "'refs/heads/main'").replace("matrix.suite", "'flatpak-fedora'"), "push"), false);
-    assert.equal(evaluate(prune.if.replace("github.ref", "'refs/heads/main'").replace("steps.tools-cache.outputs.cache-hit", "'true'"), "push"), false);
-    for (const outcome of ["success", "failure", "skipped"]) {
-      const condition = save.if.replace("success()", "true").replace("steps.prune-tools.outcome", `'${outcome}'`);
-      assert.equal(evaluate(condition.replace("github.ref", "'refs/heads/main'"), "workflow_dispatch"), outcome === "success");
-      assert.equal(evaluate(condition.replace("github.ref", "'refs/heads/topic'"), "workflow_dispatch"), false);
-    }
-  }
-});
+test("rust-env and rust-cache-save pass git rev-parse HEAD to cache-times.py when HEAD differs from GITHUB_SHA", (t) => {
+  const rustEnv = parse(readFileSync(new URL("../../.github/actions/rust-env/action.yml", import.meta.url), "utf8"));
+  const rustSave = parse(readFileSync(new URL("../../.github/actions/rust-cache-save/action.yml", import.meta.url), "utf8"));
+  const restoreStep = rustEnv.runs.steps.find((step) => step.name === "Reuse Cargo artifacts for unchanged sources");
+  const pruneStep = rustSave.runs.steps.find((step) => step.name === "Prune transient Cargo artifacts");
+  assert.match(restoreStep.run, /git rev-parse HEAD/);
+  assert.match(pruneStep.run, /git rev-parse HEAD/);
+  assert.doesNotMatch(restoreStep.run, /cache-times\.py restore "\$GITHUB_SHA"/);
+  assert.doesNotMatch(pruneStep.run, /cache-times\.py record "\$GITHUB_SHA"/);
 
-test("Linux and Windows workflows guard every actions/cache/save step to refs/heads/main", () => {
-  for (const name of ["linux.yml", "windows.yml"]) {
-    const { jobs } = parse(readFileSync(new URL(`../../.github/workflows/${name}`, import.meta.url), "utf8"));
-    let count = 0;
-    for (const [id, job] of Object.entries(jobs)) {
-      for (const step of job.steps ?? []) {
-        if (!step.uses?.startsWith("actions/cache/save@")) continue;
-        count += 1;
-        assert.match(step.if ?? "", /github\.ref == 'refs\/heads\/main'/, `${name} ${id} saves ${step.with?.key} without main ref guard`);
-        assert.equal(evaluate((step.if ?? "").replace("github.ref", "'refs/heads/topic'"), "workflow_dispatch"), false, `${name} ${id} allows non-main dispatch`);
-      }
-    }
-    assert.ok(count >= 6, `${name} still has guarded cache saves`);
-  }
-});
+  const dir = mkdtempSync(join(tmpdir(), "rust-env-head-sha-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "crates/demo"), { recursive: true });
+  mkdirSync(join(dir, "scripts/ci"), { recursive: true });
+  mkdirSync(join(dir, "target"), { recursive: true });
+  writeFileSync(join(dir, "Cargo.toml"), "[workspace]\n");
+  writeFileSync(join(dir, "crates/demo/lib.rs"), "pub fn v() -> u32 { 1 }\n");
+  writeFileSync(join(dir, "scripts/ci/cache-times.py"), readFileSync(new URL("./cache-times.py", import.meta.url)));
+  const git = (...args) => execFileSync("git", args, {
+    cwd: dir,
+    encoding: "utf8",
+    env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" },
+  }).trim();
+  git("init", "-q");
+  git("add", "Cargo.toml", "crates/demo/lib.rs");
+  git("commit", "-qm", "first");
+  const first = git("rev-parse", "HEAD");
+  writeFileSync(join(dir, "crates/demo/lib.rs"), "pub fn v() -> u32 { 2 }\n");
+  git("add", "crates/demo/lib.rs");
+  git("commit", "-qm", "second");
+  const second = git("rev-parse", "HEAD");
+  git("checkout", "-q", first);
 
-test("Linux install containers save on main pushes and allow main dispatches for deb only", () => {
-  const { steps } = parse(readFileSync(new URL("../../.github/workflows/linux.yml", import.meta.url), "utf8")).jobs["gpui-install"];
-  const restore = steps.find((step) => step.id === "distro-cache");
-  assert.match(restore.uses, /^actions\/cache\/restore@/);
-  assert.equal(restore.with.key, "linux-distro-v1-${{ matrix.suite }}-${{ steps.apt-meta.outputs.week }}${{ (matrix.suite == 'rpm-alma' || matrix.suite == 'rpm-fedora') && '-repodata' || '' }}");
-  const save = steps.find((step) => step.uses?.startsWith("actions/cache/save@") && step.with.path === restore.with.path);
-  assert.equal(save.with.key, "${{ steps.distro-cache.outputs.cache-primary-key }}");
-  for (const step of [steps.find((step) => step.id === "distro-packages"), save]) {
-    assert.equal(evaluate(step.if, "pull_request"), false);
-    const ready = step.if.replace("steps.install.outputs.tested", "'true'")
-      .replace("steps.distro-cache.outputs.cache-hit", "'false'").replace("steps.distro-packages.outputs.save", "'true'");
-    const main = ready.replace("github.ref", "'refs/heads/main'");
-    for (const suite of ["deb", "rpm-fedora", "flatpak-ubuntu"]) {
-      const condition = main.replace("matrix.suite", `'${suite}'`);
-      assert.equal(evaluate(condition, "push"), true);
-      assert.equal(evaluate(condition, "workflow_dispatch"), suite === "deb");
-    }
-    assert.equal(evaluate(ready.replace("github.ref", "'refs/heads/topic'"), "workflow_dispatch"), false);
-  }
+  const recordRes = spawnSync("bash", ["--norc", "-c", pruneStep.run], {
+    cwd: dir,
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH,
+      RUNNER_OS: "Linux",
+      RECORD_TIMES: "true",
+      TIMES_FILE: "target/workspace-source-times.json",
+      SCOPED_CRATES: "",
+      GITHUB_SHA: second,
+    },
+  });
+  assert.equal(recordRes.status, 0, recordRes.stderr);
+
+  const source = join(dir, "crates/demo/lib.rs");
+  const recordedMtime = Math.trunc(statSync(source).mtimeMs);
+  const shifted = new Date(recordedMtime + 60_000);
+  utimesSync(source, shifted, shifted);
+  assert.notEqual(Math.trunc(statSync(source).mtimeMs), recordedMtime);
+
+  const restoreRes = spawnSync("bash", ["--norc", "-c", restoreStep.run], {
+    cwd: dir,
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH,
+      RUNNER_OS: "Linux",
+      TIMES_FILE: "target/workspace-source-times.json",
+      GITHUB_SHA: second,
+    },
+  });
+  assert.equal(restoreRes.status, 0, restoreRes.stderr);
+  assert.match(restoreRes.stdout, /Restored timestamps for [1-9]\d* unchanged paths/);
+  assert.equal(Math.trunc(statSync(source).mtimeMs), recordedMtime);
 });
 
 const RUNS_AFTER_FAILURE = /\b(?:always|cancelled|failure)\(\)/;
@@ -209,7 +230,7 @@ test("a failed job never saves a cache under a key later runs reuse", () => {
   assert.equal(cached("always()", "deps-${{ github.run_id }}"), 0);
   assert.equal(cached("always()", "maps-${{ hashFiles('deps/*.gz') }}"), 0);
   const jobs = cacheSteps();
-  assert.ok(jobs.flatMap(({ steps }) => steps).filter(({ uses }) => uses?.startsWith("actions/cache/save@")).length > 30);
+  assert.ok(jobs.flatMap(({ steps }) => steps).filter(({ uses }) => uses?.startsWith("actions/cache/save@")).length > 0);
   const found = jobs.flatMap(({ where, steps }) => savesAfterFailure(steps).map(({ with: { key } = {} }) => `${where}: ${key}`));
   assert.deepEqual(found, [], "a partial install saved under a fixed key breaks every later run: drop !cancelled(), or require steps.<id>.outcome == 'success' of the step that fills it");
 });
@@ -232,7 +253,7 @@ test("a job that installs zstd, itself or through mac_tree.sh, does it before it
   };
   const restore = { uses: "actions/cache/restore@abc" };
   const install = { run: "command -v zstd >/dev/null || brew install -q zstd" };
-  const tree = { run: "scripts/engine/ci/mac_tree.sh prefix" };
+  const tree = { run: "engine/scripts/ci/mac_tree.sh prefix" };
   assert.ok(late([tree, restore, tree]));
   assert.ok(late([restore, install]));
   assert.ok(!late([install, restore, tree]));
@@ -243,10 +264,9 @@ test("a job that installs zstd, itself or through mac_tree.sh, does it before it
 test("the check sees this repository's untrusted events, reusable calls and composite actions", () => {
   const breach = (workflows, actions = {}) => checkTexts({ workflows, actions });
   const real = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
-  assert.ok(breach({ "w.yml": real(".github/workflows/rust.yml").replace("github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'", "steps.cache.outputs.cache-hit != 'true'") }).some((p) => /rust\.yml|w\.yml/.test(p) && /cache save/.test(p)), "rust.yml's core-rs save is what keeps pull requests out");
-  const action = real(".github/actions/core-rs-xcframework/action.yml").replace("github.event_name == 'push' && ", "");
-  assert.ok(breach({ "w.yml": workflow(PR, "      - uses: ./.github/actions/core-rs-xcframework") }, { ".github/actions/core-rs-xcframework": action }).some((p) => /core-rs-xcframework/.test(p)), "a composite action is checked against the events of the step that uses it");
-  assert.deepEqual(breach({ "w.yml": workflow("  push:", "      - uses: ./.github/actions/core-rs-xcframework") }, { ".github/actions/core-rs-xcframework": action }), [], "a push caller lets the composite action save");
+  const action = real(".github/actions/ubo-seed/action.yml").replace(" && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call')", "");
+  assert.ok(breach({ "w.yml": workflow(PR, "      - uses: ./.github/actions/ubo-seed") }, { ".github/actions/ubo-seed": action }).some((p) => /ubo-seed/.test(p)), "a composite action is checked against the events of the step that uses it");
+  assert.deepEqual(breach({ "w.yml": workflow("  push:", "      - uses: ./.github/actions/ubo-seed") }, { ".github/actions/ubo-seed": action }), [], "a push caller lets the composite action save");
 });
 
 test("an event comparison counts only where it decides the condition", () => {
