@@ -555,16 +555,15 @@ async function screenshot(session, file, deadline) {
 }
 
 export async function attempt(deadline, everyMs, run, { now = Date.now, wait = sleep } = {}) {
-  let last = null;
   for (;;) {
+    let last;
     try {
-      const verdict = await run();
-      if (verdict.ok || verdict.final || now() + everyMs >= deadline) return verdict;
-      last = verdict;
+      last = await run();
+      if (last.ok || last.final) return last;
     } catch (error) {
       last = unanswered(error.message);
-      if (now() + everyMs >= deadline) return last;
     }
+    if (now() + everyMs >= deadline) return last;
     await wait(everyMs);
     if (now() + everyMs > deadline) return last;
   }

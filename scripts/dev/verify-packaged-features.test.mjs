@@ -15,6 +15,7 @@ import {
   APPROVALS_NAME,
   CHECK_CLIENT_METHODS,
   CONTROL_PROTOCOL,
+  attempt,
   buildCheckClient,
   clientControl,
   controlApprovalKey,
@@ -55,7 +56,6 @@ import {
   packagedResourcesHash,
   openPage,
   parseArgs,
-  attempt,
   permanentControlError,
   pollUntil,
   runFeatureChecks,
@@ -538,10 +538,10 @@ test("a retry squeezed into the deadline's tail never replaces the verdict the e
     budgets.push(budget);
     if (budget < 1000) return { ok: false, symptom: null, detail: "Runtime.evaluate got no answer within 0.001 s" };
     return { ok: false, symptom: "not-blocked", detail: "the ad request wasn't blocked" };
-  }, { now: clock.now, wait: clock.wait });
+  }, clock);
   assert.equal(result.symptom, "not-blocked");
   assert.match(result.detail, /wasn't blocked/);
-  assert.ok(budgets.every((budget) => budget >= 1000), `every run had a retry's budget, got ${budgets.join(", ")}`);
+  assert.deepEqual(budgets, [3000, 2000.5, 1001]);
 });
 
 test("attempt keeps retrying while a run fits and returns the first one that passes", async () => {
@@ -550,7 +550,7 @@ test("attempt keeps retrying while a run fits and returns the first one that pas
   const result = await attempt(10_000, 1000, async () => {
     runs += 1;
     return runs === 3 ? { ok: true, symptom: null, detail: "blocked" } : { ok: false, symptom: null, detail: "not yet" };
-  }, { now: clock.now, wait: clock.wait });
+  }, clock);
   assert.equal(result.ok, true);
   assert.equal(runs, 3);
   assert.deepEqual(clock.waits, [1000, 1000]);
@@ -562,10 +562,25 @@ test("attempt always runs once, even with less than a retry's budget left", asyn
   const result = await attempt(500, 1000, async () => {
     runs += 1;
     throw new Error("DevTools didn't answer");
-  }, { now: clock.now, wait: clock.wait });
+  }, clock);
   assert.equal(runs, 1);
   assert.deepEqual(clock.waits, []);
   assert.match(result.detail, /DevTools didn't answer/);
+});
+
+test("after a probe throws, a retry needs at least one full interval left on waking", async () => {
+  for (let elapsed = 0; elapsed <= 5; elapsed++) {
+    const clock = fakeClock({ step: () => elapsed });
+    let runs = 0;
+    const result = await attempt(4, 2, async () => {
+      if (++runs === 1) throw new Error("lost connection");
+      return { ok: true };
+    }, clock);
+    assert.deepEqual(clock.waits, [2]);
+    assert.equal(runs, elapsed <= 2 ? 2 : 1);
+    assert.equal(result.ok, elapsed <= 2);
+    if (!result.ok) assert.equal(result.detail, "lost connection");
+  }
 });
 
 test("pollUntil still reports a timeout when that is the only thing it got", async () => {
