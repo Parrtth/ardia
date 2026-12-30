@@ -1,5 +1,5 @@
 use super::*;
-use crate::primitives::controls::{KeyCap, PANEL_CLOSE_BOX};
+use crate::primitives::controls::KeyCap;
 
 pub(super) fn shortcut_label(id: &str, title: &SharedString) -> SharedString {
     if menu_path_id(id) != id {
@@ -104,7 +104,6 @@ pub(super) fn shortcut_key_fields(
     let id: &str = &entry.id;
     let recording = view.recording.as_deref() == Some(id);
     let hovered = view.hovered_shortcut.as_deref() == Some(id);
-    let with_clear_space = |keys: KeyCap| div().pr(px(PANEL_CLOSE_BOX + space::XS)).child(keys);
     let record = PushButton::target(
         SharedString::from(format!("{prefix}:{id}")),
         format!(
@@ -153,12 +152,11 @@ pub(super) fn shortcut_key_fields(
                 } else {
                     SharedString::from(entry.shown.clone())
                 };
-                with_clear_space(
-                    KeyCap::new(text, &p)
-                        .empty(empty)
-                        .editing(recording)
-                        .hovered(hovered),
-                )
+                KeyCap::new(text, &p)
+                    .with_clear_space()
+                    .empty(empty)
+                    .editing(recording)
+                    .hovered(hovered)
             })
             .when(!recording && !entry.shown.is_empty() && hovered, |this| {
                 this.relative().child(clear_button(
@@ -184,7 +182,7 @@ pub(super) fn shortcut_key_fields(
                 .flex_col()
                 .items_stretch()
                 .group(hover_key.clone())
-                .child(with_clear_space(KeyCap::new(title, &p)))
+                .child(KeyCap::new(title, &p).with_clear_space())
                 .child(
                     clear_button(
                         view,
