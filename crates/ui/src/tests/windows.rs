@@ -1095,6 +1095,43 @@ fn settings_profile_contrast_and_download_policy_behave_correctly(cx: &mut TestA
 
 #[gpui::test]
 fn shortcut_clear_buttons_leave_the_keys_in_place_and_uncovered(cx: &mut TestAppContext) {
+    fn check(s: &mut Win<'_, SettingsWindowView>, field: &'static str, clear: &'static str) {
+        let bounds = s.bounds(field).expect("shortcut field");
+        let key_right = |s: &mut Win<'_, SettingsWindowView>| {
+            let button = s.bounds(clear);
+            s.update(|_, window, _| {
+                let scale = window.scale_factor();
+                let area = bounds.scale(scale);
+                let button = button.map(|button| button.scale(scale));
+                let right = window
+                    .painted_quads()
+                    .into_iter()
+                    .map(|quad| quad.bounds)
+                    .filter(|b| area.contains(&b.center()) && b.size.height == area.size.height)
+                    .filter(|b| Some(*b) != button)
+                    .map(|b| b.right())
+                    .max()
+                    .expect("painted keycap");
+                px(right.0 / scale)
+            })
+        };
+        let before = key_right(s);
+        let hover = |s: &mut Win<'_, SettingsWindowView>, at| {
+            let mut visual = VisualTestContext::from_window(s.handle.into(), s.cx);
+            visual.simulate_mouse_move(at, None, Modifiers::none());
+            visual.run_until_parked();
+            let button = s.bounds(clear).expect("remove button");
+            assert!(
+                button.left() - before >= px(crate::primitives::tokens::space::XS),
+                "{clear} at {button:?} leaves too little space after the key ending at {before:?}"
+            );
+            assert_eq!(key_right(s), before, "{field} shifted on hover at {at:?}");
+            button.center()
+        };
+        let remove = hover(s, bounds.center());
+        hover(s, remove);
+    }
+
     let mut s = Win::settings_on(cx, "settings-pane:Shortcuts");
     s.dispatch(Action::UpdateSettings {
         patch: state::settings::SettingsPatch::new().set(
@@ -1105,37 +1142,20 @@ fn shortcut_clear_buttons_leave_the_keys_in_place_and_uncovered(cx: &mut TestApp
     });
     s.click("shortcuts-search");
     s.typed("new tab");
-    for (field, clear) in [
-        ("shortcut:newTab", "shortcut-clear:newTab"),
-        ("shortcut-mouse:newTab", "shortcut-mouse-clear:newTab"),
-    ] {
-        let bounds = s.bounds(field).expect("shortcut field");
-        let key_right = |s: &mut Win<'_, SettingsWindowView>| {
-            s.update(|_, window, _| {
-                let scale = window.scale_factor();
-                let area = bounds.scale(scale);
-                let right = window
-                    .painted_quads()
-                    .into_iter()
-                    .map(|quad| quad.bounds)
-                    .filter(|b| area.contains(&b.center()) && b.size.height == area.size.height)
-                    .map(|b| b.right())
-                    .max()
-                    .expect("painted keycap");
-                px(right.0 / scale)
-            })
-        };
-        let before = key_right(&mut s);
-        let mut visual = VisualTestContext::from_window(s.handle.into(), s.cx);
-        visual.simulate_mouse_move(bounds.center(), None, Modifiers::none());
-        visual.run_until_parked();
-        let button = s.bounds(clear).expect("remove button");
-        assert_eq!(key_right(&mut s), before, "{field} shifted on hover");
-        assert!(
-            before < button.left(),
-            "{clear} at {button:?} covers the key ending at {before:?}"
-        );
-    }
+    check(&mut s, "shortcut:newTab", "shortcut-clear:newTab");
+    check(
+        &mut s,
+        "shortcut-mouse:newTab",
+        "shortcut-mouse-clear:newTab",
+    );
+
+    let mut s = Win::settings_on(cx, "settings-pane:Tabs");
+    s.reveal("tabs.autoHideTabs");
+    check(
+        &mut s,
+        "tabs-shortcut:toggleSidebar",
+        "tabs-shortcut-clear:toggleSidebar",
+    );
 }
 
 #[gpui::test]
